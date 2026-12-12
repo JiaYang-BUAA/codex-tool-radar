@@ -1,0 +1,94 @@
+"""Bounded GitHub reads. Never sends local history or executes repository code."""
+import base64
+import json
+import os
+import re
+import shutil
+import subprocess
+from datetime import datetime, timezone
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+
+
+class GitHubError(RuntimeError):
+    pass
+
+
+class GitHub:
+    def __init__(self):
+        self.cache = {}
+
+    def get(self, path):
+        if not path.startswith('/') or path.startswith('//') or '\n' in path:
+            raise GitHubError('Invalid GitHub API path')
+        if path in self.cache:
+            return self.cache[path]
+        token = os.environ.get('GH_TOKEN') or os.environ.get('GITHUB_TOKEN')
+        if not token and shutil.which('gh'):
+            # gh reads its own credential store; no token is printed or persisted.
+            try:
+                p = subprocess.run(['gh', 'api', '--hostname', 'github.com', path],
+                                   capture_output=True, text=True, encoding='utf-8', timeout=25,
+                                   stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                if p.returncode == 0:
+                    result = json.loads(p.stdout)
+                    self.cache[path] = result
+                    return result
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                pass
+        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'codex-tool-radar/0.1'}
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+        try:
+            with urlopen(Request('https://api.github.com' + path, headers=headers), timeout=20) as r:
+                result = json.load(r)
+        except HTTPError as e:
+            raise GitHubError(f'GitHub HTTP {e.code}; authentication, rate limit or repository access may require attention') from None
+        except (URLError, TimeoutError, ValueError, OSError):
+            raise GitHubError('GitHub request failed; network or response unavailable') from None
+        self.cache[path] = result
+        return result
+
+    def raw(self, repo, ref, path):
+        data = self.get(f'/repos/{valid_repo(repo)}/contents/{quote(path, safe="/")}?ref={quote(ref, safe="")}')
+        if not isinstance(data, dict) or data.get('encoding') != 'base64':
+            raise GitHubError('GitHub content unavailable or too large')
+        return base64.b64decode(data['content'])
+
+
+def valid_repo(value):
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', value):
+        raise ValueError('Expected owner/repository')
+    return value
+
+
+def metadata(data):
+    return {k: data.get(k) for k in ('full_name', 'html_url', 'description', 'stargazers_count',
+            'pushed_at', 'archived', 'default_branch', 'topics')} | {
+        'license': (data.get('license') or {}).get('spdx_id'),
+        'checked_at': datetime.now(timezone.utc).isoformat(),
+        'verification': 'metadata_only_not_tested',
+    }
+
+
+def search(github, queries, installed, shown, limit=15):
+    results, errors = {}, []
+    known = {i.get('source', {}).get('repo', '').lower() for i in installed if isinstance(i.get('source'), dict)}
+    for query in queries[:4]:
+        # Queries must be deliberately supplied generic terms, never constructed from local files.
+        if len(query) > 200 or re.search(r'https?://|[A-Za-z]:[\\/]|sk-[A-Za-z0-9]|gh[pousr]_', query):
+            errors.append({'query': '[omitted]', 'error': 'Use short generic keywords without paths, URLs or credentials'})
+            continue
+        try:
+            data = github.get('/search/repositories?' + urlencode({'q': query + ' archived:false', 'per_page': min(limit, 30), 'sort': 'updated'}))
+            for repo in data.get('items', []):
+                name = repo['full_name']
+                item = results.setdefault(name, metadata(repo) | {'matched_queries': []})
+                item['matched_queries'].append(query)
+                item['already_installed_source'] = name.lower() in known
+                item['previously_shown'] = name.lower() in shown
+        except GitHubError as e:
+            errors.append({'query': query, 'error': str(e)})
+    return {'candidates': list(results.values()), 'errors': errors,
+            'note': 'Candidates are unranked. Codex must inspect source, evaluate task fit and distinguish collection repositories.'}

@@ -1,0 +1,28 @@
+{
+  "name": "codex-tool-radar",
+  "version": "0.5.3",
+  "description": "根据近期 Codex 工作从 GitHub 发现有用工具，检查 Skill、MCP 和插件的可核实更新。",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "requires_local_executor": true,
+  "interface": {
+    "displayName": "Codex 工具雷达",
+    "shortDescription": "按近期工作发现工具，追踪已有工具更新",
+    "developerName": "JiaYang",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Read"
+    ],
+    "composerIcon": "./assets/radar.svg",
+    "logo": "./assets/radar.svg",
+    "brandColor": "#235CC4",
+    "defaultPrompt": [
+      "根据最近两周工作，从 GitHub 推荐值得引入的工具",
+      "检查我常用的 Skill、MCP 和插件有没有更新"
+    ]
+  },
+  "author": {
+    "name": "JiaYang-BUAA"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "tool-radar": {
+      "command": "python",
+      "args": ["-I", "-S", "-B", "-X", "utf8", "./scripts/server.py"],
+      "cwd": ".",
+      "env_vars": ["CODEX_HOME", "GH_TOKEN", "GITHUB_TOKEN"],
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 60
+    }
+  }
+}

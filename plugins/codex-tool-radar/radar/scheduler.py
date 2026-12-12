@@ -1,0 +1,251 @@
+"""Persistent per-user Windows schedule and serialized report execution."""
+from __future__ import annotations
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import base64
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from .state import atomic_json, read_json
+
+INTERVALS = (0, 6, 12, 24, 72, 168)
+ACTIONS = ('context', 'inventory', 'discover', 'updates', 'recommend')
+
+
+class BusyError(RuntimeError):
+    pass
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+@contextmanager
+def process_lock(path):
+    """OS-released byte lock: process crashes do not leave an active stale lock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open('a+b')
+    try:
+        handle.seek(0, 2)
+        if handle.tell() == 0:
+            handle.write(b'0'); handle.flush()
+        handle.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, BlockingIOError):
+            raise BusyError('Another tool radar operation is running') from None
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def load_settings(home, *, warnings=None):
+    recovery = []
+    data = read_json(Path(home)/'tool-radar'/'settings.json', {}, warnings=recovery)
+    settings = {key: value if type(value := data.get(key, 0)) is int and value in INTERVALS else 0
+                for key in ('recommend_hours', 'updates_hours')}
+    settings['use_codex_model'] = data.get('use_codex_model') is True
+    count = data.get('recommendation_count', 8)
+    settings['recommendation_count'] = count if type(count) is int and 1 <= count <= 30 else 8
+    if recovery:
+        # Old preferences cannot authorize new model usage or background checks.
+        settings.update(recommend_hours=0, updates_hours=0, use_codex_model=False)
+        if warnings is not None:
+            warnings.extend(recovery)
+            warnings.append('定时检查与模型推荐已暂停，请核对设置后重新保存。')
+    return settings
+
+
+def task_name(home):
+    import hashlib
+    digest = hashlib.sha256(str(Path(home).resolve()).casefold().encode()).hexdigest()[:12]
+    return 'CodexToolRadar-' + digest
+
+
+def _ps_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def configure_windows_task(home, root, enabled, runner=subprocess.run):
+    if os.name != 'nt':
+        if enabled: raise RuntimeError('Persistent scheduling is supported on Windows only')
+        return {'registered': False, 'platform': os.name}
+    executable = Path(sys.executable).with_name('pythonw.exe')
+    if enabled and not executable.is_file():
+        raise RuntimeError('pythonw.exe required for hidden scheduled execution')
+    import shutil
+    shell = shutil.which('pwsh')
+    if not shell: raise RuntimeError('PowerShell 7 is required for scheduled execution')
+    name = task_name(home)
+    if enabled:
+        arguments = subprocess.list2cmdline([str(Path(root)/'scripts'/'radar.py'), '--home', str(Path(home)), 'schedule-tick'])
+        script = f"""$ErrorActionPreference = 'Stop'
+$action = New-ScheduledTaskAction -Execute {_ps_quote(executable)} -Argument {_ps_quote(arguments)} -WorkingDirectory {_ps_quote(root)}
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15)
+$principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Hidden
+Register-ScheduledTask -TaskName {_ps_quote(name)} -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+$task = Get-ScheduledTask -TaskName {_ps_quote(name)}
+if ($task.State -eq 'Disabled') {{ throw 'Task disabled' }}
+"""
+    else:
+        script = f"""$ErrorActionPreference = 'Stop'
+$task = Get-ScheduledTask -TaskName {_ps_quote(name)} -ErrorAction SilentlyContinue
+if ($null -ne $task) {{ Unregister-ScheduledTask -TaskName {_ps_quote(name)} -Confirm:$false }}
+exit 0
+"""
+    encoded = base64.b64encode(script.encode('utf-16le')).decode()
+    result = runner([shell, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                    capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode: raise RuntimeError('Could not configure Windows scheduled task')
+    return {'registered': enabled, 'task_name': name, 'poll_minutes': 15,
+            'condition': '当前 Windows 用户已登录、电脑未关机，联网操作需要网络；休眠恢复后补查，不唤醒电脑。',
+            'registered_at': now().isoformat()}
+
+
+def save_settings(home, root, recommend_hours, updates_hours, configure=None, use_codex_model=None, recommendation_count=None):
+    values = {'recommend_hours': recommend_hours, 'updates_hours': updates_hours}
+    if any(type(v) is not int or v not in INTERVALS for v in values.values()):
+        raise ValueError('Unsupported interval')
+    if use_codex_model is not None and type(use_codex_model) is not bool:
+        raise ValueError('Model setting must be a boolean')
+    if recommendation_count is not None and (type(recommendation_count) is not int or not 1 <= recommendation_count <= 30):
+        raise ValueError('Recommendation count must be an integer from 1 to 30')
+    state = Path(home)/'tool-radar'
+    with process_lock(state/'settings.lock'):
+        try:
+            previous = load_settings(home)
+        except ValueError:
+            # Only a complete, explicit replacement can repair lost settings.
+            if use_codex_model is None or recommendation_count is None:
+                raise
+            previous = {}
+        values['use_codex_model'] = previous['use_codex_model'] if use_codex_model is None else use_codex_model
+        values['recommendation_count'] = previous['recommendation_count'] if recommendation_count is None else recommendation_count
+        register = configure or configure_windows_task
+        info = register(home, root, bool(recommend_hours or updates_hours))
+        try:
+            # Settings are the commit point. A tick can use only saved choices.
+            atomic_json(state/'schedule-info.json', info)
+            atomic_json(state/'settings.json', values)
+        except (OSError, ValueError):
+            enabled = bool(previous.get('recommend_hours') or previous.get('updates_hours'))
+            restored = register(home, root, enabled)
+            atomic_json(state/'schedule-info.json', restored)
+            raise
+    return {'settings': values, 'scheduler': info}
+
+
+def _read_runs(state, instant):
+    """Repair the ledger under run.lock and defer uncertain automatic attempts."""
+    path = state/'schedule-runs.json'
+    recovery = []
+    try:
+        runs = read_json(path, {}, warnings=recovery)
+    except ValueError:
+        runs = {}
+        recovery.append('Invalid execution history')
+
+    changed = False
+    for action in ('recommend', 'updates'):
+        entry = runs.get(action)
+        if not recovery and action not in runs:
+            continue
+        if not recovery and isinstance(entry, dict):
+            try:
+                prior = datetime.fromisoformat(entry.get('deferred_at') or entry.get('started_at'))
+                if prior.tzinfo is not None:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        # A missing or older backup may predate a paid attempt. Wait one full
+        # interval from recovery, without inventing a successful check.
+        runs[action] = dict(entry) if isinstance(entry, dict) else {}
+        runs[action]['deferred_at'] = instant.isoformat()
+        changed = True
+    if changed:
+        atomic_json(path, runs)
+    return runs
+
+
+def run_action(home, root, action, query=None, runner=subprocess.run, *, scheduled_at=None):
+    if action not in ACTIONS: raise ValueError('Unknown action')
+    home, root = Path(home), Path(root)
+    state = home/'tool-radar'
+    with process_lock(state/'run.lock'):
+        instant = scheduled_at or now()
+        runs = _read_runs(state, instant)
+        if scheduled_at is not None:
+            # Evaluate due time while holding the same lock as manual checks.
+            hours = load_settings(home)[action+'_hours']
+            entry = runs.get(action, {})
+            prior = entry.get('deferred_at') or entry.get('started_at')
+            if not hours or (prior and (instant - datetime.fromisoformat(prior)).total_seconds() < hours * 3600):
+                return None
+        runs[action] = {'started_at': instant.isoformat(), 'status': 'running'}
+        atomic_json(state/'schedule-runs.json', runs)
+        executable = Path(sys.executable)
+        if executable.name.lower() == 'pythonw.exe': executable = executable.with_name('python.exe')
+        command = [str(executable), '-X', 'utf8', str(root/'scripts'/'radar.py'), '--home', str(home), action]
+        if action == 'discover': command.extend(['--query', query, '--limit', '12'])
+        if action == 'updates': command.extend(['--limit', '4'])
+        if action == 'context': command.extend(['--days', '14', '--limit', '30'])
+        try:
+            # Recommendation may include two model passes plus GitHub verification.
+            # Keep the outer budget above the model adapter's own bounded timeout.
+            options = {'capture_output': True, 'text': True, 'encoding': 'utf-8',
+                       'timeout': 900 if action == 'recommend' else 360, 'cwd': str(root)}
+            if os.name == 'nt': options['creationflags'] = subprocess.CREATE_NO_WINDOW
+            process = runner(command, **options)
+            if process.returncode: raise RuntimeError('Check process failed')
+            report = json.loads(process.stdout)
+            if not isinstance(report, dict): raise ValueError('Invalid report')
+            report.setdefault('generated_at', now().isoformat())
+            atomic_json(state/'reports'/(action+'.json'), report)
+            runs[action].update(status='completed', completed_at=now().isoformat())
+            atomic_json(state/'schedule-runs.json', runs)
+            return report
+        except Exception:
+            runs[action].update(status='failed', completed_at=now().isoformat())
+            atomic_json(state/'schedule-runs.json', runs)
+            raise RuntimeError('Tool radar check did not complete') from None
+
+
+def tick(home, root, runner=subprocess.run, clock=None):
+    home = Path(home)
+    state = home/'tool-radar'
+    try:
+        with process_lock(state/'tick.lock'):
+            settings = load_settings(home)
+            completed = []
+            for action in ('recommend', 'updates'):
+                if not settings[action+'_hours']:
+                    continue
+                try:
+                    result = run_action(home, root, action, runner=runner, scheduled_at=clock or now())
+                    if result is not None:
+                        completed.append({'action': action, 'status': 'completed'})
+                except BusyError:
+                    return {'status': 'busy', 'actions': completed}
+                except RuntimeError:
+                    completed.append({'action': action, 'status': 'failed'})
+            return {'status': 'checked', 'actions': completed}
+    except BusyError:
+        return {'status': 'busy', 'actions': []}
