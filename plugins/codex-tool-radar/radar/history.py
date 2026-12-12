@@ -17,6 +17,16 @@ def _date(value):
         return None
 
 
+def weighted_titles(context):
+    # The caller already limited the window. Pass weights instead of exact timestamps to the model.
+    cutoff = datetime.now(timezone.utc) - timedelta(days=3)
+    for thread in context.get('recent_threads', []):
+        title = thread.get('title', '').strip()
+        if title and title.casefold() not in ('guardian review', 'new conversation', 'new chat'):
+            stamp = _date(thread.get('updated_at'))
+            yield title, 2 if stamp and stamp >= cutoff else 1
+
+
 def recent_work(home: Path, days=14, limit=30) -> dict:
     """Return titles and observed calls only; usage coverage is explicitly partial."""
     home = Path(home)

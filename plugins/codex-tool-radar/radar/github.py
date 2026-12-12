@@ -10,6 +10,8 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
+from .model_config import without_api_credentials
+
 
 class GitHubError(RuntimeError):
     pass
@@ -30,7 +32,7 @@ class GitHub:
             try:
                 p = subprocess.run(['gh', 'api', '--hostname', 'github.com', path],
                                    capture_output=True, text=True, encoding='utf-8', timeout=25,
-                                   stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                                   stdin=subprocess.DEVNULL, env=without_api_credentials(), creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                 if p.returncode == 0:
                     result = json.loads(p.stdout)
                     self.cache[path] = result
@@ -57,6 +59,22 @@ class GitHub:
         return base64.b64decode(data['content'])
 
 
+def recommendation_repos(github, query, limit, min_stars, excluded=()):
+    term = query + ' archived:false'
+    if min_stars:
+        term += f' stars:>={min_stars}'
+    # Ask for additional public candidates without sending local repository history.
+    size = min(100, max(8, limit * 2) + len(excluded))
+    found = github.get('/search/repositories?' + urlencode({
+        'q': term, 'per_page': size, 'sort': 'stars'}))
+    for repo in found.get('items', []):
+        if str(repo.get('full_name','')).lower() in excluded:
+            continue
+        stars = repo.get('stargazers_count')
+        if not min_stars or (type(stars) is int and stars >= min_stars):
+            yield repo
+
+
 def valid_repo(value):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', value):
         raise ValueError('Expected owner/repository')
@@ -72,7 +90,7 @@ def metadata(data):
     }
 
 
-def search(github, queries, installed, shown, limit=15):
+def search(github, queries, installed, shown, limit=15, *, excluded=()):
     results, errors = {}, []
     known = {i.get('source', {}).get('repo', '').lower() for i in installed if isinstance(i.get('source'), dict)}
     for query in queries[:4]:
@@ -84,6 +102,8 @@ def search(github, queries, installed, shown, limit=15):
             data = github.get('/search/repositories?' + urlencode({'q': query + ' archived:false', 'per_page': min(limit, 30), 'sort': 'updated'}))
             for repo in data.get('items', []):
                 name = repo['full_name']
+                if name.lower() in excluded:
+                    continue
                 item = results.setdefault(name, metadata(repo) | {'matched_queries': []})
                 item['matched_queries'].append(query)
                 item['already_installed_source'] = name.lower() in known

@@ -1,6 +1,6 @@
 {
   "name": "codex-tool-radar",
-  "version": "0.5.3",
+  "version": "0.7.1",
   "description": "根据近期 Codex 工作从 GitHub 发现有用工具，检查 Skill、MCP 和插件的可核实更新。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
@@ -18,7 +18,7 @@
     "logo": "./assets/radar.svg",
     "brandColor": "#235CC4",
     "defaultPrompt": [
-      "根据最近两周工作，从 GitHub 推荐值得引入的工具",
+      "按设置的工作分析范围，从 GitHub 推荐值得引入的工具",
       "检查我常用的 Skill、MCP 和插件有没有更新"
     ]
   },

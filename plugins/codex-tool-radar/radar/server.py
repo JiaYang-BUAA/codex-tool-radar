@@ -10,11 +10,15 @@ import subprocess
 import sys
 import threading
 from . import __version__ as VERSION
-from .scheduler import ACTIONS, BusyError, load_settings, read_json, run_action, save_settings
+from .model_config import EFFORTS, PROVIDERS, ModelError, key_status, visible_models
+from . import rec_history
+from .scheduler import process_lock, ACTIONS, BusyError, load_settings, read_json, run_action, save_settings
 
 LEGACY_URIS = ('ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html',
                'ui://tool-radar/0.5.0/app.html', 'ui://tool-radar/0.5.1/app.html',
-               'ui://tool-radar/0.5.2/app.html')
+               'ui://tool-radar/0.5.2/app.html', 'ui://tool-radar/0.5.3/app.html',
+               'ui://tool-radar/0.6.0/app.html', 'ui://tool-radar/0.6.1/app.html',
+               'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html')
 URI = f'ui://tool-radar/{VERSION}/app.html'
 MIME = 'text/html;profile=mcp-app'
 REPORT_NAMES = {'context': '使用统计', 'inventory': '本地工具', 'discover': '搜索',
@@ -68,18 +72,35 @@ def tools():
     opening['_meta'] = {'ui': {'resourceUri': URI, 'visibility': ['app']},
                         'openai/outputTemplate': URI,
                         'openai/ui': {'entrypoints': [{'type': 'global'}]}}
-    settings = tool('radar_settings', '保存工具雷达定期检查设置',
+    settings = tool('radar_settings', '保存工具雷达推荐与定期检查设置',
                     {**{key: {'type': 'integer', 'enum': [0, 6, 12, 24, 72, 168]}
                         for key in ('recommend_hours', 'updates_hours')},
-                     'use_codex_model': {'type': 'boolean', 'description': '使用已登录 Codex 模型生成推荐；未提供则保留原设置。'},
+                     'use_codex_model': {'type': 'boolean', 'description': '使用所选模型生成推荐。'},
+                     'model_provider': {'type': 'string', 'enum': list(PROVIDERS)},
+                     'reasoning_effort': {'type': 'string', 'enum': list(EFFORTS)},
+                     'codex_model': {'type': 'string', 'minLength': 1, 'maxLength': 100},
+                     'api_key_encrypted': {'type': 'string', 'minLength': 512, 'maxLength': 512},
+                     'remove_api_key': {'type': 'boolean'},
+                     'api_model': {'type': 'string', 'minLength': 1, 'maxLength': 100},
+                     'work_days': {'type':'integer', 'minimum':1, 'maximum':365},
+                     'repeat_days': {'type':'integer','enum':list(rec_history.REPEAT_DAYS)},
+                     'min_stars': {'type': 'integer', 'minimum': 0, 'maximum': 9007199254740991,
+                                   'description': '只推荐达到此 Star 数的 GitHub 仓库。0 表示不限。'},
                      'recommendation_count': {'type': 'integer', 'minimum': 1, 'maximum': 30, 'description': '每次最多推荐数量；未提供则保留原设置，默认8。'}},
                     ['recommend_hours', 'updates_hours'])
     settings['annotations']['readOnlyHint'] = False
+    history = tool('radar_history', '读取工具雷达推荐历史', {
+        'offset':{'type':'integer','minimum':0}, 'limit':{'type':'integer','minimum':1,'maximum':50},
+        'filter':{'type':'string','enum':['all','dismissed']}})
+    feedback = tool('radar_feedback', '设置或撤销不感兴趣', {
+        'repo':{'type':'string'}, 'dismissed':{'type':'boolean'}}, ['repo','dismissed'])
+    feedback['annotations']['readOnlyHint'] = False
     return [opening, tool('radar_snapshot', '读取工具雷达上次结果'), settings,
             tool('radar_run', '运行工具雷达只读检查',
                  {'action': {'type': 'string', 'enum': list(ACTIONS)},
                   'query': {'type': 'string', 'maxLength': 200}}, ['action']),
-            tool('radar_job', '读取工具雷达检查进度', {'job_id': {'type': 'string'}}, ['job_id'])]
+            tool('radar_job', '读取工具雷达检查进度', {'job_id': {'type': 'string'}}, ['job_id']),
+            tool('radar_key_public', '获取本次保存所需的加密公钥'), history, feedback]
 
 
 class RadarServer:
@@ -91,6 +112,7 @@ class RadarServer:
         self.lock = threading.Lock()
         self.executor = None
         self._dashboard = None
+        self._exchange = None
         self.runner = runner or subprocess.run
 
     def snapshot(self):
@@ -120,7 +142,14 @@ class RadarServer:
             runs = {}
             warnings.append('上次运行记录损坏，下次手动检查时将重建。')
         schedule_info['last_runs'] = runs
+        try:
+            dismissed = rec_history.dismissed(rec_history.stored(directory, warnings))
+        except (ValueError, OSError):
+            dismissed = []
+            warnings.append('推荐历史暂时无法读取，请检查本地记录。')
         return {'reports': reports, 'settings': settings, 'scheduler': schedule_info,
+                'dismissed_repos':dismissed,
+                'codex_models': visible_models(self.home), **key_status(self.home),
                 'version': VERSION, 'warnings': warnings}
 
     def start(self, action, query=None):
@@ -158,6 +187,9 @@ class RadarServer:
             result = run_action(self.home, self.root, action, query, runner=self.runner)
             with self.lock:
                 self.jobs[ident].update(status='completed', result=panel_report(action, result), completed_at=stamp())
+        except ModelError as exc:
+            with self.lock:
+                self.jobs[ident].update(status='failed', error=str(exc), completed_at=stamp())
         except BusyError:
             with self.lock:
                 self.jobs[ident].update(status='failed', error='后台已有检查正在运行，请稍后刷新结果。', completed_at=stamp())
@@ -207,13 +239,45 @@ class RadarServer:
                 return {'content': [{'type': 'text', 'text': '工具雷达'}],
                         'structuredContent': {'version': VERSION}}
             if name == 'radar_snapshot': result = self.snapshot()
+            elif name == 'radar_history':
+                result = rec_history.page(self.report_dir.parent, **args)
+            elif name == 'radar_feedback':
+                if type(args['dismissed']) is not bool:
+                    raise ValueError('Invalid feedback')
+                with process_lock(self.report_dir.parent/'record.lock'):
+                    result = rec_history.feedback(self.report_dir.parent, args['repo'],
+                                                  'rejected' if args['dismissed'] else 'shown', existing_only=True)
+            elif name == 'radar_key_public':
+                from .key_store import Exchange
+                if self._exchange:
+                    self._exchange.close()
+                self._exchange = Exchange()
+                result = {'jwk': self._exchange.public()}
             elif name == 'radar_run': result = self.start(args['action'], args.get('query'))
             elif name == 'radar_settings':
                 if 'use_codex_model' in args and type(args['use_codex_model']) is not bool:
                     raise ValueError('Model setting must be boolean')
                 if 'recommendation_count' in args and (type(args['recommendation_count']) is not int or not 1 <= args['recommendation_count'] <= 30):
                     raise ValueError('Recommendation count must be an integer from 1 to 30')
-                result = save_settings(self.home, self.root, args['recommend_hours'], args['updates_hours'], use_codex_model=args.get('use_codex_model'), recommendation_count=args.get('recommendation_count'))
+                if any(k in args and args[k] is None for k in ('min_stars','work_days','repeat_days')):
+                    raise ValueError('Numeric preferences cannot be null')
+                args = dict(args)
+                remove = args.pop('remove_api_key', False)
+                if type(remove) is not bool or (remove and 'api_key_encrypted' in args):
+                    raise ValueError('Invalid key operation')
+                sealed = b'' if remove else None
+                if 'api_key_encrypted' in args:
+                    exchange, self._exchange = self._exchange, None
+                    if exchange is None:
+                        raise ValueError('Key exchange expired')
+                    try:
+                        sealed = exchange.seal(args.pop('api_key_encrypted'))
+                    finally:
+                        exchange.close()
+                if sealed is not None and (args.get('model_provider') != 'openai' or args.get('use_codex_model') is not True):
+                    raise ValueError('Key changes require explicit API selection')
+                result = save_settings(self.home, self.root, sealed_key=sealed, **args)
+                result.update(key_status(self.home))
             else: result = self.job(args['job_id'])
             return {'content': [{'type': 'text', 'text': spec['title']}], 'structuredContent': result}
         raise LookupError('Method not found')
@@ -240,6 +304,8 @@ class RadarServer:
         return {'jsonrpc': '2.0', 'id': ident, 'error': error}
 
     def close(self):
+        if self._exchange:
+            self._exchange.close()
         if self.executor is not None:
             self.executor.shutdown(wait=True, cancel_futures=True)
 

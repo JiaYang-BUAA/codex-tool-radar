@@ -1,13 +1,14 @@
 """Local topic classification and source-backed GitHub efficiency project discovery."""
-import json
 import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 
-from .github import GitHub, GitHubError, metadata
-from .history import recent_work
+from .github import GitHub, GitHubError, metadata, recommendation_repos
+from .model_config import validate_min_stars
+from .history import recent_work, weighted_titles
+from . import rec_history
 from .inventory import scan
 
 # Only these public, generic terms leave the computer. Raw titles never do.
@@ -90,23 +91,28 @@ def _skill_header(text):
     return name.group(1) if name and skill_description(text) else None
 
 
-def recommend(home: Path, limit: int = 8) -> dict:
+def recommend(home: Path, limit: int = 8, *, min_stars=0, work_days=7, repeat_days=0, state_dir=None) -> dict:
+    validate_min_stars(min_stars)
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 30:
         raise ValueError('limit must be an integer from 1 to 30')
     network_budget = min(240, 120 + limit * 4)
     pool_limit = max(20, limit * 3)
     home = Path(home)
-    context = recent_work(home, limit=300)
+    periods = rec_history.windows({'work_days':work_days, 'repeat_days':repeat_days})
+    shown = rec_history.history(state_dir or home/'tool-radar')
+    blocked = rec_history.excluded(shown, repeat_days)
+    context = recent_work(home, days=work_days, limit=300)
     inventory = scan(home)
     items = inventory.get('items', [])
-    titles = '\n'.join(x.get('title', '') for x in context.get('recent_threads', []) if x.get('title', '').strip().lower() not in ('guardian review', 'new conversation', 'new chat'))
-    ranked = sorted([(len(re.findall(pattern, titles, re.I)), query, reason) for pattern, query, reason in TOPICS], reverse=True)
+    titles = list(weighted_titles(context))
+    ranked = sorted([(sum(weight * len(re.findall(pattern, title, re.I)) for title, weight in titles),
+                      query, reason) for pattern, query, reason in TOPICS], reverse=True)
     topics = [(query, reason) for count, query, reason in ranked if count][:min(8, max(3, (limit+3)//4))]
     queries = []
     for query, reason in topics:
         index = next(i for i, row in enumerate(TOPICS) if row[1] == query)
         queries.extend([(PROJECT_QUERIES[index], reason, index, False), (query, reason, index, True)])
-    result = {'candidates': [], 'errors': [], 'requested_limit': limit, 'generated_at': datetime.now(timezone.utc).isoformat(),
+    result = {**periods, 'recommendation_mode':'rules', 'candidates': [], 'errors': [], 'requested_limit': limit, 'min_stars': min_stars, 'generated_at': datetime.now(timezone.utc).isoformat(),
               'generic_queries': [q[0] for q in queries], 'note': '根据近期工作检索普通开源项目及 Skills；普通项目核实 README，技能核实 SKILL.md。候选尚未安装或实测，Stars 属于仓库。'}
     if not topics:
         result['errors'].append({'error': '近期标题未识别出可靠主题；请提供一个工作领域后再检索。'})
@@ -114,11 +120,6 @@ def recommend(home: Path, limit: int = 8) -> dict:
     installed_names = {str(i.get('name', '')).lower() for i in items if i.get('kind') == 'skill'}
     installed_paths = {(str((i.get('source') or {}).get('repo', '')).lower(), str((i.get('source') or {}).get('subpath', '')).strip('/')) for i in items if i.get('kind') == 'skill'}
     installed_project_repos = {str((i.get('source') or {}).get('repo', '')).lower() for i in items if i.get('kind') != 'skill'}
-    shown = {}
-    try:
-        shown = json.loads((home/'tool-radar'/'recommendations.json').read_text(encoding='utf-8-sig'))
-    except (OSError, ValueError):
-        pass
     github = GitHub()
     started = time.monotonic()
     seen = set()
@@ -128,11 +129,11 @@ def recommend(home: Path, limit: int = 8) -> dict:
             result['errors'].append({'error': '推荐检索达到时间预算，返回已核实候选。'})
             break
         try:
-            found = github.get('/search/repositories?' + urlencode({'q': query+' archived:false', 'per_page': min(60, max(8, limit*2)), 'sort': 'stars'}))
+            found = list(recommendation_repos(github, query, limit, min_stars, blocked))
         except GitHubError as exc:
             result['errors'].append({'query': query, 'error': str(exc)})
             continue
-        for repo in found.get('items', []):
+        for repo in found:
             name = repo.get('full_name', '')
             if (name, skill_search) in seen or repo.get('archived') or inspected >= pool_limit or time.monotonic() - started > network_budget:
                 continue
@@ -195,7 +196,10 @@ def recommend(home: Path, limit: int = 8) -> dict:
                 result['candidates'].extend(repo_candidates[:max(1, min(4, (limit+3)//4))])
             except (GitHubError, ValueError, UnicodeError, KeyError) as exc:
                 result['errors'].append({'repo': name, 'error': '候选源码核实失败：'+type(exc).__name__})
-    result['candidates'].sort(key=lambda x: (x['previously_shown'], -x['relevance_score'], -(x.get('stargazers_count') or 0)))
+    # Break ties by the recent work signal before considering popularity.
+    priority = {query: rank for rank, (query, *_) in enumerate(queries)}
+    result['candidates'].sort(key=lambda x: (-x['relevance_score'], priority[x['matched_queries'][0]],
+                                             -(x.get('stargazers_count') or 0)))
     # Keep coverage across work topics/types before filling by score; never invent diversity.
     diverse, remaining, covered, urls = [], [], set(), set()
     for candidate in result['candidates']:

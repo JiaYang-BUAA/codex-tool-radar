@@ -44,7 +44,7 @@ class ModelTests(unittest.TestCase):
                     return {'items':[{'full_name':f'demo/pdf{i}','description':'PDF extraction'} for i in range(60)]}
                 return super().get(path)
         for limit in (1,8,30):
-            def model(home,prompt,schema):
+            def model(home,prompt,schema,model_id,effort):
                 if 'needs' in schema['properties']:
                     return {'needs':[{'query':'pdf table extraction','pain_point':'提取报告'}]}
                 self.assertEqual(schema['properties']['selected']['maxItems'],limit)
@@ -77,14 +77,27 @@ class ModelTests(unittest.TestCase):
         with patch('radar.model_recommend._run_model',side_effect=[plan,choice]):
             with self.assertRaises(RuntimeError): recommend_with_codex(Path('unused'))
 
-    @patch('radar.model_recommend.shutil.which',return_value='codex')
+    @patch('radar.model_recommend.scan', return_value={'items':[]})
+    @patch('radar.model_recommend.recent_work', return_value={})
+    @patch('radar.model_recommend.GitHub',GitHubFixture)
+    def test_codex_does_not_rank_below_threshold(self,*unused):
+        with patch('radar.model_recommend._run_model',return_value={'needs':[{'pain_point':'PDF','query':'pdf tables'}]}) as model:
+            result = recommend_with_codex(Path('unused'),settings={'min_stars':13})
+            self.assertEqual([],result['candidates'])
+            self.assertEqual(model.call_count,1)
+
+    @patch('radar.model_recommend._codex_cli',return_value='codex')
     def test_cli_environment_and_tool_event_rejection(self,which):
         def run(args,**kwargs):
+            self.assertNotIn('TOOL_RADAR_OPENAI_API_KEY',kwargs['env'])
             self.assertNotIn('OPENAI_API_KEY',kwargs['env'])
             self.assertNotIn('GH_TOKEN',kwargs['env'])
+            self.assertEqual(args[args.index('--model')+1], 'gpt-6.2-sol')
+            self.assertIn('model_reasoning_effort="high"',args)
+            self.assertIn('forced_login_method="chatgpt"',args)
             self.assertIn('--ignore-user-config',args)
             self.assertIn('read-only',args)
             Path(args[args.index('--output-last-message')+1]).write_text('{}')
             return type('Result',(),{'returncode':0,'stdout':json.dumps({'item':{'type':'command_execution'}})})()
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{'OPENAI_API_KEY':'secret','GH_TOKEN':'secret'}),patch('radar.model_recommend.subprocess.run',side_effect=run):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{'TOOL_RADAR_OPENAI_API_KEY':'secret','OPENAI_API_KEY':'secret','GH_TOKEN':'secret'}),patch('radar.model_recommend.subprocess.run',side_effect=run):
             with self.assertRaises(RuntimeError): _run_model(Path(tmp),'test',{})

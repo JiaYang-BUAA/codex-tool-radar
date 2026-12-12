@@ -36,6 +36,17 @@ class RecommendTests(unittest.TestCase):
         for bad in (0,31,True,'8'):
             with self.assertRaises(ValueError): recommend(Path('unused'),limit=bad)
 
+    @patch('radar.recommend.scan', return_value={'items':[]})
+    @patch('radar.recommend.recent_work', return_value={'recent_threads':[{'title':'论文参考文献管理'}]})
+    @patch('radar.recommend.GitHub', FakeGitHub)
+    def test_minimum_stars_includes_equality_and_skips_low_repos(self, *unused):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(recommend(Path(tmp),min_stars=42)['candidates'])
+            FakeGitHub.calls = []
+            self.assertFalse(recommend(Path(tmp),min_stars=43)['candidates'])
+            self.assertTrue(FakeGitHub.calls)
+            self.assertTrue(all('stars%3A%3E%3D43' in path for path in FakeGitHub.calls))
+
     def test_generic_plugin_word_is_not_codex_match(self):
         self.assertEqual(_project_match({'description':'Plugin skills for a cooking application'}, 'readme '*40, 7)[0], 0)
 

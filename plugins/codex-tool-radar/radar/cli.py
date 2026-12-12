@@ -8,7 +8,9 @@ from pathlib import Path
 
 from .github import GitHub, search, valid_repo
 from .history import recent_work
+from . import rec_history
 from .inventory import scan
+from .model_config import ModelError
 from .scheduler import load_settings, process_lock, tick
 from .state import atomic_json, read_json
 from .updates import check_updates, _local_tree, _signature
@@ -31,7 +33,7 @@ def main(argv=None):
     p.add_argument('--output', type=Path, help='Write JSON report to this path instead of stdout')
     subs = p.add_subparsers(dest='command', required=True)
     context = subs.add_parser('context', help='Read local recent thread titles and actual tool-use evidence')
-    context.add_argument('--days', type=int, default=14)
+    context.add_argument('--days', type=int, help='Defaults to the configured recommendation window')
     context.add_argument('--limit', type=int, default=30)
     subs.add_parser('inventory', help='Inventory local skills, MCP configurations and cached plugins')
     subs.add_parser('recommend', help='Recommend GitHub tools from recent local work')
@@ -68,19 +70,23 @@ def main(argv=None):
                 count = settings['recommendation_count']
                 if settings['use_codex_model']:
                     from .model_recommend import recommend_with_codex
-                    result = recommend_with_codex(args.home, limit=count)
-                    if not isinstance(result, dict) or result.get('recommendation_mode') != 'codex':
+                    result = recommend_with_codex(args.home, limit=count, settings=settings, state_dir=state_dir)
+                    if not isinstance(result, dict) or result.get('recommendation_mode') != settings['model_provider']:
                         raise RuntimeError('Model recommendation did not return a verified model result')
                 else:
                     from .recommend import recommend
-                    result = recommend(args.home, limit=count)
+                    result = recommend(args.home, limit=count, min_stars=settings['min_stars'],
+                                       state_dir=state_dir, **rec_history.windows(settings))
+                result.update(rec_history.windows(settings))
+                result['generated_at'] = datetime.now(timezone.utc).isoformat()
+                with process_lock(state_dir/'record.lock'):
+                    rec_history.record_report(state_dir, result)
         elif args.command == 'context':
-            result = recent_work(args.home, days=max(1, min(args.days, 90)), limit=max(1, min(args.limit, 100)))
+            days = args.days if args.days is not None else load_settings(args.home)['work_days']
+            result = recent_work(args.home, days=max(1, min(days, 365)), limit=max(1, min(args.limit, 100)))
         elif args.command == 'record':
             repo = valid_repo(args.repo).lower()
-            history = read_json(state_dir / 'recommendations.json', {})
-            history[repo] = {'feedback': args.feedback, 'at': datetime.now(timezone.utc).isoformat()}
-            atomic_json(state_dir / 'recommendations.json', history)
+            rec_history.feedback(state_dir, repo, args.feedback)
             result = {'recorded': repo, 'feedback': args.feedback}
         else:
             config = read_json(state_dir / 'sources.json', {})
@@ -122,8 +128,10 @@ def main(argv=None):
                 atomic_json(state_dir / 'sources.json', config)
                 result = {'tracked': args.id, 'source': config[args.id]}
             elif args.command == 'discover':
-                history = read_json(state_dir / 'recommendations.json', {})
-                result = search(GitHub(), args.query, inventory['items'], set(history), max(1, min(args.limit, 30)))
+                history = rec_history.history(state_dir)
+                blocked = rec_history.excluded(history, load_settings(args.home)['repeat_days'])
+                result = search(GitHub(), args.query, inventory['items'], set(history),
+                                max(1, min(args.limit, 30)), excluded=blocked)
             else:
                 items = inventory['items']
                 if args.id:
@@ -158,13 +166,17 @@ def main(argv=None):
                     result['results'].extend(retained)
                 result['deferred_ids'] = deferred
                 result['inventory_warnings'] = inventory.get('warnings', [])
-        result['generated_at'] = datetime.now(timezone.utc).isoformat()
+        if args.command != 'recommend':
+            result['generated_at'] = datetime.now(timezone.utc).isoformat()
         if args.output:
             atomic_json(args.output, result, backup=args.output.parent == state_dir / 'reports')
             print(str(args.output.resolve()))
         else:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    except ModelError as exc:
+        print('radar-model:' + exc.code, file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError) as exc:
         print(f'Radar failed ({type(exc).__name__}); inspect local file access/JSON without exposing credentials.', file=sys.stderr)
         return 1

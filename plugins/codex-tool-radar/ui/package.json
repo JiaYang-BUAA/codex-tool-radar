@@ -1,6 +1,6 @@
 {
   "name": "codex-tool-radar-ui",
-  "version": "0.5.3",
+  "version": "0.7.1",
   "description": "",
   "scripts": {
     "build": "node build.mjs",

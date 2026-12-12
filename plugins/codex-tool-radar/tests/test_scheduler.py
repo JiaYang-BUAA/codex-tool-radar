@@ -154,8 +154,8 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(read_json(path, {})['valid'])
         self.assertEqual([], list(path.parent.glob('*.tmp')))
 
-    def test_model_flag_defaults_off_and_legacy_saves_preserve(self):
-        self.assertFalse(load_settings(self.home)['use_codex_model'])
+    def test_model_flag_defaults_on_and_legacy_saves_preserve(self):
+        self.assertTrue(load_settings(self.home)['use_codex_model'])
         enabled=[]
         def configure(home,root,active):
             enabled.append(active)

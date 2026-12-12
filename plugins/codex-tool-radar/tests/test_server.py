@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from radar.model_config import MODEL_DEFAULTS
 from radar.server import RadarServer, URI, VERSION
 
 
@@ -40,7 +41,7 @@ class ServerTests(unittest.TestCase):
         entry = self.call('tools/list')['result']['tools'][0]
         self.assertEqual(entry['_meta']['ui']['resourceUri'], URI)
         self.assertEqual(entry['_meta']['openai/outputTemplate'], URI)
-        for uri in (URI, 'ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html', 'ui://tool-radar/0.5.0/app.html'):
+        for uri in (URI, 'ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html', 'ui://tool-radar/0.5.0/app.html', 'ui://tool-radar/0.5.3/app.html', 'ui://tool-radar/0.6.0/app.html', 'ui://tool-radar/0.6.1/app.html', 'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html'):
             resource = self.call('resources/read', {'uri': uri})['result']['contents'][0]
             self.assertEqual(resource['uri'], uri)
             self.assertEqual(resource['mimeType'], 'text/html;profile=mcp-app')
@@ -68,7 +69,7 @@ class ServerTests(unittest.TestCase):
         (directory/'context.json').write_text('{"recent_threads":[{"title":"private-title"}],"usage_evidence":[]}')
         result = self.call('tools/call', {'name': 'radar_snapshot'})['result']
         data = result['structuredContent']
-        self.assertEqual(settings, data['settings'])
+        self.assertEqual(settings | MODEL_DEFAULTS | {'min_stars':0,'work_days':7,'repeat_days':0}, data['settings'])
         self.assertIsNone(data['reports']['recommend'])
         self.assertEqual([{'kind': 'skill'}], data['reports']['inventory']['items'])
         self.assertNotIn('private-', json.dumps(result))
@@ -113,7 +114,7 @@ class ServerTests(unittest.TestCase):
 
     def test_recommend_and_settings_exposed(self):
         self.assertIn('recommend',self.call('tools/list')['result']['tools'][3]['inputSchema']['properties']['action']['enum'])
-        self.assertEqual({'recommend_hours':0,'updates_hours':0,'use_codex_model':False,'recommendation_count':8}, self.server.snapshot()['settings'])
+        self.assertEqual({'recommend_hours':0,'updates_hours':0,'use_codex_model':True,'recommendation_count':8,'min_stars':0,'work_days':7,'repeat_days':0,**MODEL_DEFAULTS}, self.server.snapshot()['settings'])
         self.assertIn('error',self.call('tools/call',{'name':'radar_settings','arguments':{'recommend_hours':True,'updates_hours':24}}))
         self.assertIn('error',self.call('tools/call',{'name':'radar_settings','arguments':{'recommend_hours':0,'updates_hours':0,'use_codex_model':None}}))
         for count in (None, True, 0, 31, 1.5, '8'):

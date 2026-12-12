@@ -9,7 +9,9 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .state import atomic_json, read_json
+from .model_config import key_path, validate_min_stars, MESSAGES, MODEL_DEFAULTS, ModelError, model_options, without_api_credentials
+from .rec_history import windows
+from .state import _replace, atomic_json, read_json
 
 INTERVALS = (0, 6, 12, 24, 72, 168)
 ACTIONS = ('context', 'inventory', 'discover', 'updates', 'recommend')
@@ -61,7 +63,11 @@ def load_settings(home, *, warnings=None):
     data = read_json(Path(home)/'tool-radar'/'settings.json', {}, warnings=recovery)
     settings = {key: value if type(value := data.get(key, 0)) is int and value in INTERVALS else 0
                 for key in ('recommend_hours', 'updates_hours')}
-    settings['use_codex_model'] = data.get('use_codex_model') is True
+    # A legacy scheduled check with no explicit choice must not start using credits.
+    settings['use_codex_model'] = data.get('use_codex_model', not settings['recommend_hours']) is True
+    settings.update(model_options(data))
+    settings.update(windows(data))
+    settings['min_stars'] = validate_min_stars(data.get('min_stars', 0))
     count = data.get('recommendation_count', 8)
     settings['recommendation_count'] = count if type(count) is int and 1 <= count <= 30 else 8
     if recovery:
@@ -113,14 +119,16 @@ exit 0
 """
     encoded = base64.b64encode(script.encode('utf-16le')).decode()
     result = runner([shell, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-                    capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+                    capture_output=True, text=True, env=without_api_credentials(), timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode: raise RuntimeError('Could not configure Windows scheduled task')
     return {'registered': enabled, 'task_name': name, 'poll_minutes': 15,
             'condition': '当前 Windows 用户已登录、电脑未关机，联网操作需要网络；休眠恢复后补查，不唤醒电脑。',
             'registered_at': now().isoformat()}
 
 
-def save_settings(home, root, recommend_hours, updates_hours, configure=None, use_codex_model=None, recommendation_count=None):
+def save_settings(home, root, recommend_hours, updates_hours, configure=None, use_codex_model=None, recommendation_count=None, min_stars=None, sealed_key=None, work_days=None, repeat_days=None, **model_fields):
+    if set(model_fields) - set(MODEL_DEFAULTS):
+        raise ValueError('Unknown model preference')
     values = {'recommend_hours': recommend_hours, 'updates_hours': updates_hours}
     if any(type(v) is not int or v not in INTERVALS for v in values.values()):
         raise ValueError('Unsupported interval')
@@ -137,14 +145,40 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
             if use_codex_model is None or recommendation_count is None:
                 raise
             previous = {}
+        values.update(model_options(previous | model_fields))
+        periods = {'work_days':work_days, 'repeat_days':repeat_days}
+        values.update(windows(previous | {k:v for k,v in periods.items() if v is not None}))
+        values['min_stars'] = validate_min_stars(previous.get('min_stars', 0) if min_stars is None else min_stars)
         values['use_codex_model'] = previous['use_codex_model'] if use_codex_model is None else use_codex_model
         values['recommendation_count'] = previous['recommendation_count'] if recommendation_count is None else recommendation_count
+        # None keeps the stored key, an empty byte string removes it.
+        path = key_path(home)
+        if sealed_key is not None:
+            if not isinstance(sealed_key, bytes) or not values['use_codex_model'] or values['model_provider'] != 'openai':
+                raise ValueError('Key changes require OpenAI API mode')
+            try:
+                old_key = path.read_bytes()
+            except FileNotFoundError:
+                old_key = None
         register = configure or configure_windows_task
         info = register(home, root, bool(recommend_hours or updates_hours))
         try:
             # Settings are the commit point. A tick can use only saved choices.
             atomic_json(state/'schedule-info.json', info)
-            atomic_json(state/'settings.json', values)
+            if sealed_key is not None:
+                if sealed_key:
+                    _replace(path, sealed_key)
+                else:
+                    path.unlink(missing_ok=True)
+            try:
+                atomic_json(state/'settings.json', values)
+            except (OSError, ValueError):
+                if sealed_key is not None:
+                    if old_key is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        _replace(path, old_key)
+                raise
         except (OSError, ValueError):
             enabled = bool(previous.get('recommend_hours') or previous.get('updates_hours'))
             restored = register(home, root, enabled)
@@ -212,9 +246,15 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
             # Keep the outer budget above the model adapter's own bounded timeout.
             options = {'capture_output': True, 'text': True, 'encoding': 'utf-8',
                        'timeout': 900 if action == 'recommend' else 360, 'cwd': str(root)}
+            if action != 'recommend':
+                options['env'] = without_api_credentials()
             if os.name == 'nt': options['creationflags'] = subprocess.CREATE_NO_WINDOW
             process = runner(command, **options)
-            if process.returncode: raise RuntimeError('Check process failed')
+            if process.returncode:
+                code = (process.stderr or '').strip().removeprefix('radar-model:')
+                if action == 'recommend' and code in MESSAGES:
+                    raise ModelError(code)
+                raise RuntimeError('Check process failed')
             report = json.loads(process.stdout)
             if not isinstance(report, dict): raise ValueError('Invalid report')
             report.setdefault('generated_at', now().isoformat())
@@ -222,9 +262,11 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
             runs[action].update(status='completed', completed_at=now().isoformat())
             atomic_json(state/'schedule-runs.json', runs)
             return report
-        except Exception:
+        except Exception as exc:
             runs[action].update(status='failed', completed_at=now().isoformat())
             atomic_json(state/'schedule-runs.json', runs)
+            if isinstance(exc, ModelError):
+                raise
             raise RuntimeError('Tool radar check did not complete') from None
 
 

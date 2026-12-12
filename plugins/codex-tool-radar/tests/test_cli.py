@@ -40,15 +40,16 @@ class CLITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); output=root/'result.json'
             limits=[]
-            def model(home,limit=8):
+            def model(home,limit=8,*,settings=None,state_dir=None):
                 limits.append(limit)
                 return {'recommendation_mode':'codex','recommendations':[]}
             fake=types.SimpleNamespace(recommend_with_codex=model)
             args=['--home',d,'--output',str(output),'recommend']
             with patch.dict('sys.modules',{'radar.model_recommend':fake}), patch('radar.recommend.recommend',return_value={'recommendation_mode':'rules'}) as rules, contextlib.redirect_stdout(io.StringIO()):
+                atomic_json(root/'tool-radar/settings.json',{'use_codex_model':False})
                 self.assertEqual(0,main(args))
                 self.assertEqual('rules',json.loads(output.read_text(encoding='utf-8'))['recommendation_mode'])
-                rules.assert_called_once_with(root,limit=8)
+                rules.assert_called_once_with(root,limit=8,min_stars=0,work_days=7,repeat_days=0,state_dir=root/'tool-radar')
                 atomic_json(root/'tool-radar/settings.json',{'use_codex_model':True,'recommendation_count':17})
                 self.assertEqual(0,main(args))
                 self.assertEqual('codex',json.loads(output.read_text(encoding='utf-8'))['recommendation_mode'])
@@ -60,7 +61,7 @@ class CLITests(unittest.TestCase):
             root=Path(d); output=root/'result.json'
             output.write_text('{"previous":true}',encoding='utf-8')
             atomic_json(root/'tool-radar/settings.json',{'use_codex_model':True})
-            def fail(home,limit=8): raise RuntimeError('private-token-in-exception')
+            def fail(home,limit=8,*,settings=None,state_dir=None): raise RuntimeError('private-token-in-exception')
             fake=types.SimpleNamespace(recommend_with_codex=fail)
             stderr=io.StringIO()
             with patch.dict('sys.modules',{'radar.model_recommend':fake}), patch('radar.recommend.recommend') as rules, contextlib.redirect_stderr(stderr):
@@ -73,7 +74,7 @@ class CLITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
             atomic_json(root/'tool-radar/settings.json',{'use_codex_model':True})
-            fake=types.SimpleNamespace(recommend_with_codex=lambda home,limit=8:{'recommendation_mode':'rules'})
+            fake=types.SimpleNamespace(recommend_with_codex=lambda home,limit=8,*,settings=None,state_dir=None:{'recommendation_mode':'rules'})
             with patch.dict('sys.modules',{'radar.model_recommend':fake}), contextlib.redirect_stderr(io.StringIO()):
                 with process_lock(root/'tool-radar/recommend.lock'):
                     self.assertEqual(1,main(['--home',d,'recommend']))
