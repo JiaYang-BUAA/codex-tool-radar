@@ -101,3 +101,106 @@ class ModelTests(unittest.TestCase):
             return type('Result',(),{'returncode':0,'stdout':json.dumps({'item':{'type':'command_execution'}})})()
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{'TOOL_RADAR_OPENAI_API_KEY':'secret','OPENAI_API_KEY':'secret','GH_TOKEN':'secret'}),patch('radar.model_recommend.subprocess.run',side_effect=run):
             with self.assertRaises(RuntimeError): _run_model(Path(tmp),'test',{})
+
+
+@patch('radar.model_recommend.scan',return_value={'items':[]})
+@patch('radar.model_recommend.recent_work',return_value={'recent_threads':[]})
+class ExpansionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.plan = {'needs':[dict(query='pdf table extraction', broad_query='pdf tools',
+                                  alternate_query='document parsing', pain_point='处理表格')]}
+        self.prompts = []
+        self.requests = []
+        self.hits = [['first'], ['first','second'], ['SECOND','third']]
+        fixture = GitHubFixture()
+
+        def get(path):
+            from radar.github import GitHubError
+            self.requests.append(path)
+            if path.startswith('/search/'):
+                names = self.hits.pop(0)
+                if names is None:
+                    raise GitHubError('unavailable')
+                return {'items':[dict(full_name='demo/'+name, stargazers_count=50,
+                        pushed_at='2018-01-01',private=name=='private') for name in names]}
+            if 'broken' in path:
+                raise GitHubError('deleted')
+            return GitHubFixture.get(fixture,path)
+        fixture.get = get
+        self.github = fixture
+
+    def recommend(self, selections, limit=2):
+        def model(home,prompt,schema,model_id,effort):
+            if 'needs' in schema['properties']:
+                return self.plan
+            self.assertNotIn('pushed_at',prompt)
+            self.assertIn('权重仅用于工作需求排序',prompt)
+            self.prompts.append(json.loads(prompt.split('DATA=',1)[1]))
+            names = selections.pop(0)
+            if names is None:
+                raise RuntimeError('bad ranking')
+            return {'selected':[dict(candidate_id='demo/'+name,reason='原因',use_case='场景',
+                    project_description='用途',existing_tools_comparison='优势') for name in names],
+                    'summary':'本轮筛选结束'}
+        with patch('radar.model_recommend.GitHub',return_value=self.github), \
+             patch('radar.model_recommend._run_model',side_effect=model):
+            return recommend_with_codex(self.home,limit,settings={'min_stars':50})
+
+    def test_expand_only_for_shortfall_and_never_rank_twice(self,*_):
+        result=self.recommend([['first'],['third']])
+        self.assertEqual([c['full_name'] for c in result['candidates']],['demo/first','demo/third'])
+        self.assertEqual(result['search_stats'],dict(queries_attempted=3,queries_succeeded=3,
+            verified=3,evaluated=3,rounds=2))
+        self.assertEqual(self.prompts[1]['already_selected'],['demo/first'])
+        self.assertEqual([c['candidate_id'] for c in self.prompts[1]['candidates']],['demo/third'])
+        self.assertNotIn('readme_excerpt',json.dumps(result))
+        self.assertEqual(len([s for s in self.requests if s.endswith('/readme')]),3)
+        self.assertTrue(all('stars%3A%3E%3D50' in s and 'is%3Apublic' in s
+                            for s in self.requests if s.startswith('/search/')))
+
+    def test_no_extra_calls_when_full(self,*_):
+        result=self.recommend([['first','second']])
+        self.assertEqual(result['search_stats']['rounds'],1)
+        self.assertEqual(len(result['generic_queries']),2)
+
+    def test_small_pool_ranked_once_skips_private_and_broken(self,*_):
+        self.hits=[['private','broken'],['first'],['third']]
+        result=self.recommend([['third']])
+        self.assertEqual(len(self.prompts),1)
+        self.assertEqual(result['search_stats']['evaluated'],2)
+        self.assertEqual(result['errors'][0]['code'],'readme_unavailable')
+        self.assertNotIn('/repos/demo/private/readme',self.requests)
+
+    def test_failed_supplement_keeps_first_pass(self,*_):
+        result=self.recommend([['first'],None])
+        self.assertEqual(result['search_stats']['evaluated'],2)
+        self.assertEqual(result['errors'][0]['code'],'ranking_failed')
+        self.assertEqual(result['candidates'][0]['full_name'],'demo/first')
+
+    def test_partial_search_distinct_from_full_failure(self,*_):
+        from radar.model_config import ModelError
+        self.hits=[None,['first'],[]]
+        result=self.recommend([[]])
+        self.assertEqual(result['errors'][0]['code'],'search_failed')
+        self.assertEqual(result['search_stats']['queries_succeeded'],2)
+        for hits, error in [([None]*3,'github_search'),([['broken'],[],[]],'github_readme')]:
+            self.hits=hits
+            with self.assertRaises(ModelError) as raised:
+                self.recommend([])
+            self.assertEqual(raised.exception.code,error)
+
+    def test_reject_unsafe_expansion_before_any_github_request(self,*_):
+        self.plan['needs'][0]['alternate_query']='https://private.test'
+        with self.assertRaises(RuntimeError):
+            self.recommend([])
+        self.assertEqual(self.requests,[])
+
+    def test_bounded_pool_across_rounds(self,*_):
+        self.hits=[[f'file{n}' for n in range(60)], ['other'], [f'new{n}' for n in range(30)]]
+        result=self.recommend([[],[]],limit=8)
+        self.assertEqual([len(p['candidates']) for p in self.prompts],[32,18])
+        self.assertEqual(result['search_stats']['verified'],50)
+        self.assertEqual(self.prompts[0]['candidates'][1]['candidate_id'],'demo/other')

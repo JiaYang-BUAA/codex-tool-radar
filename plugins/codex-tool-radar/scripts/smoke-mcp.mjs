@@ -14,7 +14,7 @@ try {
     env: {CODEX_HOME: sandbox} }));
   console.log('connected');
   const listed = await client.listTools();
-  for (const name of ['radar_open','radar_snapshot','radar_run','radar_job','radar_settings','radar_key_public','radar_history','radar_feedback']) if (!listed.tools.some(tool => tool.name === name)) throw Error('Missing tool ' + name);
+  for (const name of ['radar_open','radar_snapshot','radar_run','radar_job','radar_settings','radar_key_public','radar_history','radar_feedback','radar_models']) if (!listed.tools.some(tool => tool.name === name)) throw Error('Missing tool ' + name);
   const entry = listed.tools.find(tool => tool.name === 'radar_open');
   const resource = await client.readResource({ uri: entry._meta.ui.resourceUri });
   const opened = await client.callTool({ name: 'radar_open' });

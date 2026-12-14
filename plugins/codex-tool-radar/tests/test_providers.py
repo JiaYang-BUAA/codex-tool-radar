@@ -13,6 +13,65 @@ from radar.server import RadarServer
 from radar.state import atomic_json
 
 
+class CatalogTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.server = RadarServer(home=self.home)
+        self.addCleanup(self.server.close)
+        connection = patch('http.client.HTTPSConnection')
+        self.https = connection.start()
+        self.addCleanup(connection.stop)
+        self.response = self.https.return_value.getresponse.return_value
+        self.response.status = 200
+        self.response.read.return_value = json.dumps({'data': [
+            {'id': 'api-only'}, {'id': 'api-only'}, {'id': '<invalid>'}, {'id': 'sk-test-key'}]}).encode()
+        env = patch.dict(os.environ, {'TOOL_RADAR_OPENAI_API_KEY':'sk-test-key','OPENAI_API_KEY':''})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def catalog(self, provider='openai', refresh=False):
+        return self.server.dispatch('tools/call', {'name':'radar_models',
+            'arguments':{'provider':provider,'refresh':refresh}})['structuredContent']
+
+    def test_models_private_and_cached(self):
+        self.server.snapshot()
+        self.assertIn('gpt-6.2-sol', self.catalog('codex')['models'])
+        self.https.assert_not_called()
+        self.assertEqual(['api-only'], self.catalog()['models'])
+        self.assertTrue(self.catalog()['cached'])
+        self.https.assert_called_once_with('api.openai.com', timeout=6)
+        self.https.return_value.request.assert_called_once_with('GET','/v1/models',
+            headers={'Authorization':'Bearer sk-test-key'})
+        self.assertNotIn('sk-test-key',(self.home/'tool-radar/api-models.json').read_text())
+        self.assertFalse(self.catalog(refresh=True)['cached'])
+        self.assertEqual(2, self.https.call_count)
+
+    def test_failure_keeps_last_good_catalog_only_for_same_key(self):
+        self.catalog()
+        self.response.read.return_value = b'{"data":[]}'
+        self.assertEqual(['api-only'], self.catalog(refresh=True)['models'])
+        self.response.status = 403
+        self.response.read.return_value = b'private-error'
+        result = self.catalog(refresh=True)
+        self.assertEqual(['api-only'], result['models'])
+        self.assertNotIn('private-error',str(result))
+        with patch.dict(os.environ, {'TOOL_RADAR_OPENAI_API_KEY':'sk-replaced'}):
+            self.assertEqual([],self.catalog()['models'])
+        self.https.return_value.request.side_effect = TimeoutError()
+        self.assertEqual(['api-only'], self.catalog(refresh=True)['models'])
+        with patch.dict(os.environ, {'TOOL_RADAR_OPENAI_API_KEY':''}):
+            self.assertEqual([], self.catalog()['models'])
+
+    def test_only_fixed_providers_and_boolean_refresh(self):
+        with self.assertRaises(ValueError):
+            self.catalog('unknown')
+        with self.assertRaises(ValueError):
+            self.catalog(refresh=1)
+        self.https.assert_not_called()
+
+
 class Preferences(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

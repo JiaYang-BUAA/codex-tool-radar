@@ -41,7 +41,7 @@ class ServerTests(unittest.TestCase):
         entry = self.call('tools/list')['result']['tools'][0]
         self.assertEqual(entry['_meta']['ui']['resourceUri'], URI)
         self.assertEqual(entry['_meta']['openai/outputTemplate'], URI)
-        for uri in (URI, 'ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html', 'ui://tool-radar/0.5.0/app.html', 'ui://tool-radar/0.5.3/app.html', 'ui://tool-radar/0.6.0/app.html', 'ui://tool-radar/0.6.1/app.html', 'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html'):
+        for uri in (URI, 'ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html', 'ui://tool-radar/0.5.0/app.html', 'ui://tool-radar/0.5.3/app.html', 'ui://tool-radar/0.6.0/app.html', 'ui://tool-radar/0.6.1/app.html', 'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html', 'ui://tool-radar/0.7.1/app.html', 'ui://tool-radar/0.7.2/app.html', 'ui://tool-radar/0.8.0/app.html', 'ui://tool-radar/0.8.1/app.html', 'ui://tool-radar/0.8.2/app.html'):
             resource = self.call('resources/read', {'uri': uri})['result']['contents'][0]
             self.assertEqual(resource['uri'], uri)
             self.assertEqual(resource['mimeType'], 'text/html;profile=mcp-app')

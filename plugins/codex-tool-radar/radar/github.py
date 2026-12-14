@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -20,6 +21,15 @@ class GitHubError(RuntimeError):
 class GitHub:
     def __init__(self):
         self.cache = {}
+        self.deadline = None
+
+    def _timeout(self, default, discovery):
+        if self.deadline is None:
+            return default
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise GitHubError('GitHub time budget exceeded')
+        return min(left, discovery)
 
     def get(self, path):
         if not path.startswith('/') or path.startswith('//') or '\n' in path:
@@ -31,7 +41,7 @@ class GitHub:
             # gh reads its own credential store; no token is printed or persisted.
             try:
                 p = subprocess.run(['gh', 'api', '--hostname', 'github.com', path],
-                                   capture_output=True, text=True, encoding='utf-8', timeout=25,
+                                   capture_output=True, text=True, encoding='utf-8', timeout=self._timeout(25, 8),
                                    stdin=subprocess.DEVNULL, env=without_api_credentials(), creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
                 if p.returncode == 0:
                     result = json.loads(p.stdout)
@@ -43,7 +53,7 @@ class GitHub:
         if token:
             headers['Authorization'] = 'Bearer ' + token
         try:
-            with urlopen(Request('https://api.github.com' + path, headers=headers), timeout=20) as r:
+            with urlopen(Request('https://api.github.com' + path, headers=headers), timeout=self._timeout(20, 5)) as r:
                 result = json.load(r)
         except HTTPError as e:
             raise GitHubError(f'GitHub HTTP {e.code}; authentication, rate limit or repository access may require attention') from None
@@ -59,15 +69,26 @@ class GitHub:
         return base64.b64decode(data['content'])
 
 
-def recommendation_repos(github, query, limit, min_stars, excluded=()):
+def recommendation_repos(github, query, limit, min_stars, excluded=(), *, best_match=False, warnings=None):
     term = query + ' archived:false'
     if min_stars:
         term += f' stars:>={min_stars}'
     # Ask for additional public candidates without sending local repository history.
     size = min(100, max(8, limit * 2) + len(excluded))
-    found = github.get('/search/repositories?' + urlencode({
-        'q': term, 'per_page': size, 'sort': 'stars'}))
-    for repo in found.get('items', []):
+    params = {'q': term, 'per_page': size}
+    if best_match:
+        # Keep GitHub's relevance order for AI discovery. Never send private README text to a model.
+        params['q'] += ' is:public'
+    else:
+        params['sort'] = 'stars'
+    found = github.get('/search/repositories?' + urlencode(params))
+    if not isinstance(found, dict) or not isinstance(found.get('items'), list):
+        raise GitHubError('Invalid repository search response')
+    if found.get('incomplete_results') and warnings is not None:
+        warnings.append({'query':query, 'code':'search_incomplete', 'error':'GitHub 仅返回了部分结果。'})
+    for repo in found['items']:
+        if not isinstance(repo, dict) or (best_match and repo.get('private')):
+            continue
         if str(repo.get('full_name','')).lower() in excluded:
             continue
         stars = repo.get('stargazers_count')

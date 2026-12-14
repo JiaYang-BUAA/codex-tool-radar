@@ -10,7 +10,7 @@ import subprocess
 import sys
 import threading
 from . import __version__ as VERSION
-from .model_config import EFFORTS, PROVIDERS, ModelError, key_status, visible_models
+from .model_config import EFFORTS, PROVIDERS, ModelError, api_models, key_status, visible_models
 from . import rec_history
 from .scheduler import process_lock, ACTIONS, BusyError, load_settings, read_json, run_action, save_settings
 
@@ -18,7 +18,7 @@ LEGACY_URIS = ('ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html',
                'ui://tool-radar/0.5.0/app.html', 'ui://tool-radar/0.5.1/app.html',
                'ui://tool-radar/0.5.2/app.html', 'ui://tool-radar/0.5.3/app.html',
                'ui://tool-radar/0.6.0/app.html', 'ui://tool-radar/0.6.1/app.html',
-               'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html')
+               'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html', 'ui://tool-radar/0.7.1/app.html', 'ui://tool-radar/0.7.2/app.html', 'ui://tool-radar/0.8.0/app.html', 'ui://tool-radar/0.8.1/app.html', 'ui://tool-radar/0.8.2/app.html')
 URI = f'ui://tool-radar/{VERSION}/app.html'
 MIME = 'text/html;profile=mcp-app'
 REPORT_NAMES = {'context': '使用统计', 'inventory': '本地工具', 'discover': '搜索',
@@ -95,12 +95,15 @@ def tools():
     feedback = tool('radar_feedback', '设置或撤销不感兴趣', {
         'repo':{'type':'string'}, 'dismissed':{'type':'boolean'}}, ['repo','dismissed'])
     feedback['annotations']['readOnlyHint'] = False
+    models = tool('radar_models', '读取模型列表', {
+        'provider': {'type':'string', 'enum':list(PROVIDERS)}, 'refresh': {'type':'boolean'}}, ['provider'])
+    models['annotations']['openWorldHint'] = True
     return [opening, tool('radar_snapshot', '读取工具雷达上次结果'), settings,
             tool('radar_run', '运行工具雷达只读检查',
                  {'action': {'type': 'string', 'enum': list(ACTIONS)},
                   'query': {'type': 'string', 'maxLength': 200}}, ['action']),
             tool('radar_job', '读取工具雷达检查进度', {'job_id': {'type': 'string'}}, ['job_id']),
-            tool('radar_key_public', '获取本次保存所需的加密公钥'), history, feedback]
+            tool('radar_key_public', '获取本次保存所需的加密公钥'), history, feedback, models]
 
 
 class RadarServer:
@@ -239,6 +242,11 @@ class RadarServer:
                 return {'content': [{'type': 'text', 'text': '工具雷达'}],
                         'structuredContent': {'version': VERSION}}
             if name == 'radar_snapshot': result = self.snapshot()
+            elif name == 'radar_models':
+                if args['provider'] not in PROVIDERS or type(args.get('refresh', False)) is not bool:
+                    raise ValueError('Invalid model source')
+                result = (api_models(self.home, args.get('refresh', False)) if args['provider'] == 'openai'
+                          else {'models': visible_models(self.home)})
             elif name == 'radar_history':
                 result = rec_history.page(self.report_dir.parent, **args)
             elif name == 'radar_feedback':

@@ -1,6 +1,6 @@
 import {App,applyDocumentTheme,applyHostStyleVariables} from '@modelcontextprotocol/ext-apps';
 import {OpenAIExtensions} from '@openai/mcp-extensions/app';
-const version = '0.7.1';
+const version = '0.8.3';
 const app = new App({name: 'codex-tool-radar', version}, {}, {autoResize: false});
 new OpenAIExtensions(app);
 const defaultModel = 'gpt-6.2-sol';
@@ -20,12 +20,15 @@ const state = {
   connected: false,
   busy: false,
   saving: false,
+  savingKey: false,
   settingsDirty: false,
   settingsLoaded: false,
   version,
 };
 const embedded = window.parent !== window;
 let snapshotRequest;
+let editRevision = 0, saveTimer, saveQueued = false, saveFailed = false;
+let validationMessage = '';
 let refreshTimer;
 let nextRetry = 2000;
 let lastRead = 0;
@@ -43,9 +46,71 @@ function unpack(response){if(response?.isError)throw new Error(response.content?
 function notice(text,error=false){$('#notice').hidden=!text;$('#notice').textContent=text;$('#notice').classList.toggle('error',error)}
 function empty(target,title,detail,compact=false){target.replaceChildren();const box=el('div','empty'+(compact?' compact':''));box.append(el('strong','',title),el('span','',detail));target.append(box)}
 function safeLink(value){try{const u=new URL(value);return u.protocol==='https:'&&u.hostname==='github.com'?u.href:null}catch{return null}}
-function badge(status){return el('span','badge '+(status==='up_to_date'?'good':status==='check_failed'?'error':nonempty(status).includes('modified')||status==='update_available'?'warn':'muted'),statuses[status]||'状态待核实')}
+const statusHelp = {
+  update_available: 'GitHub 上有新版本或文件变化。更新前可以先查看改动。',
+  local_modified_upstream_changed: '本地和 GitHub 上的文件都变了。请先备份并对比差异，避免覆盖本地修改。',
+  local_modified: '本地文件有变化，未发现 GitHub 上有新改动。建议保留本地修改。',
+  different_unverified: '本地与 GitHub 内容或版本不同，暂时无法判断哪边更新。请先对比差异。',
+  unverifiable: '已识别来源，但缺少可比较的版本或文件。请核对安装版本和来源路径。',
+  unknown_source: '缺少可靠的 GitHub 仓库或目录信息。确认安装来源后才能检查更新。',
+  check_failed: '本次检查未完成。请查看工具下方的原因，排查后重试。',
+  up_to_date: '本地与来源的文件内容或版本一致，暂时无需更新。',
+  installed_ahead: '本地版本高于 GitHub 最新发布版，建议保留当前版本。',
+};
+// Share explanations across rows and keep them outside the scrolling list.
+const statusTips = new Map();
+let activeTip;
+function hideStatusTip() {
+  if (activeTip) activeTip.hidden = true;
+  activeTip = null;
+}
+function showStatusTip(node, tip) {
+  hideStatusTip();
+  activeTip = tip;
+  const rect = node.getBoundingClientRect();
+  tip.hidden = false;
+  const x = rect.left + (rect.width - tip.offsetWidth) / 2;
+  const above = rect.top - tip.offsetHeight;
+  const y = above >= 8 ? above : rect.bottom;
+  tip.style.left = Math.max(8, Math.min(x, document.documentElement.clientWidth - tip.offsetWidth - 8)) + 'px';
+  tip.style.top = Math.max(8, Math.min(y, window.innerHeight - tip.offsetHeight - 8)) + 'px';
+}
+document.addEventListener('keydown', event => { if (event.key === 'Escape') hideStatusTip(); });
+document.addEventListener('scroll', hideStatusTip, true);
+window.addEventListener('resize', hideStatusTip);
+document.addEventListener('pointerdown', event => {
+  if (activeTip && !activeTip.contains(event.target)) hideStatusTip();
+});
+
+function badge(status) {
+  const key = Object.hasOwn(statusHelp,status) ? status : 'unknown';
+  const tone = key === 'up_to_date' ? 'good' : key === 'check_failed' ? 'error'
+    : key.includes('modified') || key === 'update_available' ? 'warn' : 'muted';
+  const node = el('span','badge ' + tone,statuses[key] || '状态待核实');
+  let tip = statusTips.get(key);
+  if (!tip) {
+    tip = el('div','status-tip');
+    tip.id = 'tip-' + key;
+    tip.hidden = true;
+    tip.setAttribute('role','tooltip');
+    tip.append(el('span','',statusHelp[key] || '无法识别此状态，请重新检查更新。'));
+    tip.onmouseleave = hideStatusTip;
+    document.body.append(tip);
+    statusTips.set(key,tip);
+  }
+  node.tabIndex = 0;
+  node.setAttribute('aria-describedby',tip.id);
+  node.onmouseenter = node.onfocus = node.onclick = () => showStatusTip(node,tip);
+  node.onmouseleave = event => {
+    if (activeTip === tip && !tip.contains(event.relatedTarget)) hideStatusTip();
+  };
+  node.onblur = () => { if (activeTip === tip) hideStatusTip(); };
+  return node;
+}
 function setTab(name){
+  hideStatusTip();
   if (name !== 'settings') {
+    flushPending();
     clearKeyDraft();
     updateModelFields();
     updateControls();
@@ -56,6 +121,7 @@ function setTab(name){
     button.classList.toggle('active', active);
     button.setAttribute('aria-pressed', String(active));
   }
+  if (name === 'settings') return loadModels();
   if (name === 'history') return loadHistory(0);
 }
 function textValue(value){if(typeof value==='string')return value;if(Array.isArray(value))return value.filter(v=>typeof v==='string').join('；');return ''}
@@ -68,6 +134,75 @@ function repoName(item) {
   return /^[\w.-]+\/[\w.-]+$/.test(id) ? id : '';
 }
 
+// Only use a validated repository or its exact SKILL.md path. Never copy report prose into a command.
+const selectedProjects = new Set();
+function installTarget(c) {
+  const repo = repoName(c);
+  if (!repo || repo.split('/').some(segment => /^\.+$/.test(segment))) return '';
+  const root = 'https://github.com/' + repo;
+  const url = safeLink(c.skill_url || c.project_url || c.html_url || root);
+  if (!url) return '';
+  const path = new URL(url).pathname;
+  if (path.toLowerCase().replace(/\/$/, '') === '/' + repo.toLowerCase() && !c.skill_url) return root;
+  if (!path.toLowerCase().startsWith('/' + repo.toLowerCase() + '/blob/')) return '';
+  const file = path.split('/').slice(4);
+  if (file.length < 2 || file.at(-1).toLowerCase() !== 'skill.md' ||
+      !file.every(segment => /^[\w.%~-]+$/.test(segment))) return '';
+  return root + '/blob/' + file.join('/');
+}
+
+function updateSelection() {
+  const boxes = [...document.querySelectorAll('.install-choice')];
+  const visible = new Set(boxes.map(box => box.value));
+  for (const url of selectedProjects) if (!visible.has(url)) selectedProjects.delete(url);
+  for (const box of boxes) box.checked = selectedProjects.has(box.value);
+  const count = selectedProjects.size;
+  $('#install-tools').hidden = !boxes.length;
+  $('#select-all').checked = count > 0 && count === visible.size;
+  $('#select-all').indeterminate = count > 0 && count < visible.size;
+  $('#selection-count').textContent = count ? '已选 ' + count + ' 项' : '';
+  $('#copy-install').disabled = !count;
+  $('#copy-result').hidden = true;
+  $('#install-prompt').hidden = true;
+  $('#install-prompt').value = '';
+}
+
+$('#select-all').onchange = event => {
+  selectedProjects.clear();
+  if (event.target.checked) for (const box of document.querySelectorAll('.install-choice')) selectedProjects.add(box.value);
+  updateSelection();
+};
+
+$('#copy-install').onclick = async () => {
+  if (!selectedProjects.size) return;
+  const field = $('#install-prompt');
+  const result = $('#copy-result');
+  const prompt = [
+    '请在这台电脑上为我安装以下 GitHub 项目，只处理列出的目标。链接指向 SKILL.md 时，只安装对应的 Skill。',
+    ...[...selectedProjects].map((url, index) => (index + 1) + '. ' + url),
+    '',
+    '请先检查系统环境、现有安装和官方安装说明。已可用的项目直接复用，保留已有配置。优先使用用户目录或隔离环境，Skill、MCP 和插件请接入 Codex。',
+    '请审查安装脚本，只执行安装所需的操作。若需要管理员权限、覆盖已有文件、提供密钥或付费，请先向我确认。无法在本机安装的项目请说明原因。',
+    '完成后逐项验证，告诉我安装位置、验证结果、如何使用，以及是否需要重启 Codex。'
+  ].join('\n');
+  field.value = prompt;
+  let copied = false;
+  try {
+    await window.navigator.clipboard.writeText(prompt);
+    copied = true;
+  } catch {
+    if (field.value !== prompt) return;
+    field.hidden = false;
+    field.focus();
+    field.select();
+    try { copied = document.execCommand('copy'); } catch {}
+  }
+  if (field.value !== prompt) return;
+  field.hidden = copied;
+  result.textContent = copied ? '已复制，粘贴到 Codex 即可。' : '请复制下方提示词，粘贴到 Codex。';
+  result.hidden = false;
+};
+
 function candidateCard(c, history = false) {
   const row = el('article','candidate');
   const repo = repoName(c);
@@ -79,6 +214,19 @@ function candidateCard(c, history = false) {
     title.rel = 'noopener noreferrer';
   }
   const top = el('div','candidate-heading');
+  const target = history ? '' : installTarget(c);
+  if (target) {
+    const box = el('input','install-choice');
+    box.type = 'checkbox';
+    box.value = target;
+    box.setAttribute('aria-label','选择安装 ' + candidateName(c));
+    box.onchange = () => {
+      if (box.checked) selectedProjects.add(target);
+      else selectedProjects.delete(target);
+      updateSelection();
+    };
+    top.append(box);
+  }
   top.append(title,starCount(c));
   row.append(top);
   const description = nonempty(c.project_description) || nonempty(c.skill_description) || (c.skill_name ? '' : nonempty(c.description));
@@ -86,7 +234,13 @@ function candidateCard(c, history = false) {
   const actions = el('div','candidate-actions');
   if (history) {
     const info = [repo !== candidateName(c) ? repo : '', c.at ? '上次推荐 '+date(c.at,true) : ''].filter(Boolean);
-    if (info.length) actions.append(el('span','history-info',info.join(' · ')));
+    const known = Number.isSafeInteger(c.times_recommended) && c.times_recommended > 0;
+    const count = el('span','history-count',known ? '推荐 ' + c.times_recommended + ' 次' : '推荐次数未知');
+    count.title = '按本机可追溯的推荐轮次统计，同一仓库每轮计一次。旧版记录可能不完整。';
+    const meta = el('div','history-info');
+    meta.append(count);
+    if (info.length) meta.append(el('span','',info.join(' · ')));
+    actions.append(meta);
   } else {
     const scenario = firstSentence(c.existing_tools_comparison ? (c.use_case || c.reason) : c.reason);
     if (scenario) {
@@ -194,6 +348,33 @@ function modeLabel(provider, model, effort) {
   const strength = Object.hasOwn(efforts, effort) ? '推理强度 ' + efforts[effort] : '';
   return [label, nonempty(model), strength].filter(Boolean).join(' · ');
 }
+function recommendationStatus(report) {
+  const stats = report.search_stats;
+  const errors = Array.isArray(report.errors) ? report.errors : [];
+  const skipped = errors.filter(e => e?.code === 'readme_unavailable').length;
+  const ranking = errors.some(e => e?.code === 'ranking_failed');
+  const incomplete = errors.some(e => !['readme_unavailable','ranking_failed'].includes(e?.code))
+    || stats?.queries_succeeded < stats?.queries_attempted;
+  const notes = [];
+  if (incomplete) notes.push('部分检索未完成，结果可能不全。');
+  if (ranking) notes.push('部分候选未能完成模型评估。');
+  if (skipped) notes.push(skipped + ' 个候选项目的说明无法核实，已跳过。');
+  const summary = nonempty(report.summary);
+  if (!report.candidates.length && stats?.queries_attempted > 0 && stats.queries_succeeded === 0) {
+    return {title:'GitHub 检索失败', detail:'未取得搜索结果，请稍后重试。'};
+  }
+  if (!report.candidates.length && ranking && !stats?.evaluated) {
+    return {title:'模型评估失败', detail:'已找到候选项目，但未能完成筛选，请稍后重试。'};
+  }
+  if (incomplete || ranking) {
+    return {title:incomplete ? '检索结果不完整' : '模型评估未完成',
+      detail:summary || '本轮没有可显示的推荐，请稍后重试。', warning:notes.join('')};
+  }
+  const noCandidates = stats?.queries_succeeded > 0 && stats.verified === 0;
+  const title = noCandidates ? '未找到可核实的候选项目'
+    : stats?.evaluated > 0 ? '已评估 ' + stats.evaluated + ' 个项目，暂无合适的推荐' : '暂无合适的项目';
+  return {title, detail:summary || '可以稍后再次生成推荐。', warning:notes.join('')};
+}
 function renderCandidates(){
   const report=state.reports.recommend;
   const target=$('#candidates');
@@ -207,20 +388,20 @@ function renderCandidates(){
   if(!report) empty(target,'从近期工作开始','点击“生成推荐”，查找适合你的工具项目。');
   else if(!rows.length && original.length) empty(target,'本轮项目均已隐藏','可在推荐历史中恢复，或重新生成推荐。');
   else if(!candidates.length && rows.length) empty(target, '当前列表没有达到 '+minimum.toLocaleString()+' Star 的项目', '可降低最低 Star 数，或重新生成推荐。');
-  else if(!candidates.length) empty(target,'暂无合适的项目',report.errors?.length?'本次查询未完整完成，可以稍后重试。':(report.summary||'可以稍后再次生成推荐。'));
   else {
-    target.append(...candidates.map(c => candidateCard(c)));
-    if (rows.length > candidates.length) target.append(el('p','fineprint','只显示至少 '+minimum.toLocaleString()+' Star 的项目。'));
-    if(report.errors?.length) {
-      const skipped=Array.isArray(report.errors) && report.errors.every(e=>e?.repo && e?.code==='readme_unavailable');
-      target.append(el('p','fineprint',skipped
-        ? '另有 '+report.errors.length+' 个候选项目的说明无法核实，已跳过。'
-        : '部分检索未完成，已保留本次核实的推荐。'));
+    const status = recommendationStatus(report);
+    if (!candidates.length) empty(target, status.title, status.detail);
+    else {
+      target.append(...candidates.map(c => candidateCard(c)));
+      if (rows.length > candidates.length) target.append(el('p','fineprint','只显示至少 '+minimum.toLocaleString()+' Star 的项目。'));
     }
+    if (status.warning) target.append(el('p','fineprint',status.warning));
   }
+  updateSelection();
 }
 function renderUsage(){const work=state.reports.context;const target=$('#usage');target.replaceChildren();const evidence=(work?.usage_evidence||[]).filter(e=>e.type==='skill_read'&&Number.isFinite(e.count)&&e.count>0).sort((a,b)=>b.count-a.count);if(!work)empty(target,'尚无使用统计','点击“刷新统计”，读取近期实际 Skill 使用证据。',true);else if(!evidence.length)empty(target,'未识别到 Skill 读取','历史覆盖可能不完整；这不代表你没有使用过 Skill。',true);else{const max=Math.max(...evidence.map(e=>e.count));for(const item of evidence.slice(0,8)){const row=el('div','usage-row');row.append(el('span','usage-name',item.name),el('span','usage-count',item.count+' 次'));const track=el('div','usage-track'),bar=el('span');bar.style.width=Math.max(3,item.count/max*100)+'%';track.append(bar);row.append(track);target.append(row)}}const end=work?.generated_at?new Date(work.generated_at):null;const days=Number(work?.days||work?.coverage?.days||14);if(end&&!Number.isNaN(end.valueOf())&&days>0&&days<=365){const start=work?.window_start||work?.coverage?.start||new Date(end.valueOf()-days*86400000).toISOString();$('#coverage-period').textContent=date(start)+' — '+date(end.toISOString())}else $('#coverage-period').textContent='最近 14 天 · 部分调用证据';}
 function renderUpdates() {
+  hideStatusTip();
   const report=state.reports.updates;
   const summary=$('#update-summary');
   summary.replaceChildren();
@@ -274,20 +455,87 @@ function normalizeSettings(value) {
 function validModel(id) {
   return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(id) && !/^sk-/i.test(id);
 }
+let apiModels = [], apiRequested = false, catalogRequest = 0, catalogBusy = false;
+function modelStatus(text = '') {
+  $('#model-status').textContent = text;
+  $('#model-status').hidden = !text;
+}
+function fillModels(api, selected) {
+  const select = $(api ? '#api-choice' : '#codex-model');
+  const ids = new Set(api ? apiModels : [defaultModel, ...state.codexModels]);
+  const option = (id, label = id) => {
+    const item = el('option', '', label);
+    item.value = id;
+    return item;
+  };
+  select.replaceChildren();
+  if (api) {
+    for (const id of new Set([state.settings.api_model, selected])) {
+      if (id && !ids.has(id)) select.append(option(id, id + (ids.size ? '（未列出）' : '')));
+    }
+  }
+  if (api) {
+    const common = new Set(state.codexModels.filter(id => ids.has(id)));
+    for (const [title, rows] of [['Codex 同名模型', [...common]], ['其他 API 模型', [...ids].filter(id => !common.has(id))]]) {
+      if (!rows.length) continue;
+      const group = el('optgroup');
+      group.label = title;
+      group.append(...rows.map(id => option(id)));
+      select.append(group);
+    }
+  } else select.append(...[...ids].map(id => option(id)));
+  select.append(option('', '输入其他模型 ID…'));
+  select.value = api || ids.has(selected) ? selected : '';
+}
+function resetCatalog() {
+  catalogRequest++;
+  catalogBusy = false;
+  apiRequested = false;
+  apiModels = [];
+  modelStatus();
+}
+async function loadModels(refresh = false) {
+  const provider = $('#model-provider').value;
+  const api = provider === 'openai';
+  if (catalogBusy || !state.connected || !state.settingsLoaded || state.saving ||
+      !$('#use-codex-model').checked || (!refresh && (!api || apiRequested))) return;
+  if (api && (state.removeKey || $('#api-key').value.trim() || state.apiKeySource === 'none')) {
+    modelStatus('请先保存 API Key，再加载模型列表。');
+    return;
+  }
+  const request = ++catalogRequest;
+  catalogBusy = true;
+  if (api) apiRequested = true;
+  modelStatus('正在读取模型列表…');
+  updateControls();
+  try {
+    const result = await call('radar_models', {provider, refresh});
+    if (request !== catalogRequest) return;
+    const ids = Array.isArray(result.models) ? [...new Set(result.models.filter(validModel))] : [];
+    if (ids.length) {
+      if (api) apiModels = ids;
+      else state.codexModels = ids;
+      // Read the selection after the request so a new choice or custom draft survives.
+      fillModels(api, $(api ? '#api-choice' : '#codex-model').value);
+    }
+    const kept = api ? apiModels.length : state.codexModels.length;
+    const error = result.error || (!ids.length && '未读取到可用模型。');
+    modelStatus(error ? error + (kept ? ' 已保留上次的列表。' : ' 可手动输入模型 ID。')
+      : result.warning || (refresh ? '已刷新 ' + ids.length + ' 个模型。' : ''));
+  } catch {
+    if (request === catalogRequest) modelStatus('读取模型列表失败，已保留原选项。请稍后刷新。');
+  } finally {
+    if (request === catalogRequest) {
+      catalogBusy = false;
+      updateControls();
+    }
+  }
+}
 function populateModels() {
-  const ids = new Set([defaultModel, ...state.codexModels]);
-  const select = $('#codex-model');
-  const options = [...ids].map(id => {
-    const option = el('option', '', id);
-    option.value = id;
-    return option;
-  });
-  const custom = el('option', '', '输入其他模型 ID…');
-  custom.value = '';
-  select.replaceChildren(...options, custom);
-  $('#api-suggestions').replaceChildren(...options.map(option => option.cloneNode(true)));
-  select.value = ids.has(state.settings.codex_model) ? state.settings.codex_model : '';
-  $('#custom-model').value = select.value ? '' : state.settings.codex_model;
+  fillModels(false, state.settings.codex_model);
+  $('#custom-model').value = $('#codex-model').value ? '' : state.settings.codex_model;
+  fillModels(true, state.settings.api_model);
+  $('#api-model').value = '';
 }
 function acceptKeyStatus(data) {
   state.apiKeySource = data.api_key_configured === true
@@ -328,10 +576,11 @@ function updateModelFields() {
   $('#codex-field').hidden = api;
   $('#custom-model').hidden = Boolean($('#codex-model').value);
   $('#api-field').hidden = !api;
+  $('#api-model').hidden = Boolean($('#api-choice').value);
   renderKeyField(enabled && api);
   $('#model-cost').textContent = !enabled ? '仅使用本地规则，不消耗模型额度。'
-    : api ? '手动和定时生成推荐均按 OpenAI API 用量单独计费。'
-    : '手动和定时生成推荐都会消耗 Codex 额度。';
+    : api ? '手动和定时生成均按 OpenAI API 用量单独计费，含补搜每次最多调用模型 3 次。'
+    : '手动和定时生成均消耗 Codex 额度，含补搜每次最多调用模型 3 次。';
 }
 function missingApiKey() {
   return state.settings.use_codex_model && state.settings.model_provider === 'openai' && state.apiKeySource === 'none';
@@ -361,23 +610,27 @@ function updateControls() {
   updateHistoryControls();
   const pending = state.busy || state.saving || state.updatingFeedback || Boolean(snapshotRequest);
   $('#refresh').disabled = pending || !embedded;
-  $('#save-settings').disabled = pending || !state.connected || !state.settingsLoaded;
+  $('#retry-settings').disabled = state.saving || !state.connected || !state.settingsLoaded;
+  for (const button of document.querySelectorAll('[data-model-refresh]')) {
+    button.disabled = catalogBusy || state.saving || !state.connected || !state.settingsLoaded;
+    button.setAttribute('aria-busy', String(catalogBusy));
+  }
   const saveKey = $('#save-api-key');
   const keyChanged = state.removeKey || Boolean($('#api-key').value.trim());
-  saveKey.disabled = $('#save-settings').disabled || $('#key-field').hidden || !keyChanged;
-  saveKey.textContent = state.saving && keyChanged ? '保存中…' : state.removeKey ? '确认移除' : '保存';
+  saveKey.disabled = state.saving || !state.connected || !state.settingsLoaded || Boolean(snapshotRequest) || $('#key-field').hidden || !keyChanged;
+  saveKey.textContent = state.savingKey ? '保存中…' : state.removeKey ? '确认移除' : '保存';
   for (const button of document.querySelectorAll('[data-run]')) {
     button.disabled = pending || !state.connected || !lastRead ||
-      (button.dataset.run === 'recommend' && (!state.settingsLoaded || missingApiKey()));
+      (button.dataset.run === 'recommend' && (!state.settingsLoaded || state.settingsDirty || missingApiKey()));
   }
   $('#custom-range').hidden = $('#work-days').value !== 'custom';
   for (const control of document.querySelectorAll('#settings-form select, #settings-form input, #remove-api-key')) {
-    control.disabled = state.saving || !state.settingsLoaded || (control.id === 'api-key' && state.removeKey) || Boolean(control.closest('#settings-form [hidden]'));
+    control.disabled = state.savingKey || !state.settingsLoaded || (control.id === 'api-key' && state.removeKey) || Boolean(control.closest('#settings-form [hidden]'));
   }
 }
 
-function renderSettings() {
-  if (state.settingsLoaded && !state.settingsDirty) {
+function renderSettings(keepForm = false) {
+  if (state.settingsLoaded && !state.settingsDirty && !keepForm) {
     $('#work-days').value = workPresets.has(state.settings.work_days) ? String(state.settings.work_days) : 'custom';
     $('#custom-days').value = String(state.settings.work_days);
     $('#repeat-days').value = String(state.settings.repeat_days);
@@ -386,7 +639,6 @@ function renderSettings() {
     $('#use-codex-model').checked = state.settings.use_codex_model;
     $('#model-provider').value = state.settings.model_provider;
     populateModels();
-    $('#api-model').value = state.settings.api_model;
     $('#reasoning-effort').value = state.settings.reasoning_effort;
     $('#recommend-hours').value = String(state.settings.recommend_hours);
     $('#updates-hours').value = String(state.settings.updates_hours);
@@ -394,8 +646,7 @@ function renderSettings() {
   updateModelFields();
   renderNextMode();
   $('#version').textContent = '工具雷达 ' + state.version;
-  if (!state.settingsLoaded) $('#settings-status').textContent = '尚未读取设置';
-  else if (!state.saving) $('#settings-status').textContent = state.settingsDirty ? '有未保存的更改' : '设置已同步';
+  renderSaveStatus();
   updateControls();
 }
 
@@ -445,7 +696,13 @@ function acceptSnapshot(data) {
   const dismissedChanged = Array.isArray(data.dismissed_repos) && acceptDismissed(data.dismissed_repos);
   const settings = data.settings;
   state.codexModels = Array.isArray(data.codex_models) ? data.codex_models.filter(validModel) : [];
+  const previousKey = state.apiKeySource;
   acceptKeyStatus(data);
+  if (previousKey !== state.apiKeySource || state.catalogRevision !== data.catalog_revision) {
+    state.catalogRevision = data.catalog_revision;
+    resetCatalog();
+    if (state.settingsDirty) fillModels(true, $('#api-choice').value);
+  }
   state.settingsLoaded = isRecord(settings) && intervals.has(settings.recommend_hours)
     && intervals.has(settings.updates_hours) && !legacySettingsError;
   if (state.settingsLoaded) state.settings = normalizeSettings(settings);
@@ -459,6 +716,7 @@ function acceptSnapshot(data) {
   if (changed) render();
   else renderSettings();
   lastRead = Date.now();
+  if (!$('[data-panel="settings"]').hidden) void loadModels();
 }
 
 function theme(context) {
@@ -549,6 +807,7 @@ function snapshot() {
     return false;
   }).finally(() => {
     snapshotRequest = undefined;
+    if (saveQueued && state.connected && state.settingsLoaded) void saveSettings();
     updateControls();
     queueRefresh(delay);
   });
@@ -558,7 +817,7 @@ function snapshot() {
 
 document.addEventListener('visibilitychange', () => {
   window.clearTimeout(refreshTimer);
-  if (document.hidden) return;
+  if (document.hidden) { flushPending(); return; }
   if (!state.connected || !$('#connection-error').hidden || Date.now() - lastRead >= 15000) void snapshot();
   else queueRefresh();
 });
@@ -593,7 +852,7 @@ async function waitForJob(id) {
 
 async function run(action, query) {
   if (state.busy || state.saving || state.updatingFeedback || snapshotRequest || !state.connected || !lastRead) return;
-  if (action === 'recommend' && (!state.settingsLoaded || missingApiKey())) return;
+  if (action === 'recommend' && (!state.settingsLoaded || state.settingsDirty || missingApiKey())) return;
   state.busy = true;
   updateControls();
   notice({
@@ -628,112 +887,169 @@ for (const button of document.querySelectorAll('[data-tab]')) {
 for (const button of document.querySelectorAll('[data-run]')) {
   button.onclick = () => run(button.dataset.run);
 }
+for (const button of document.querySelectorAll('[data-model-refresh]')) button.onclick = () => loadModels(true);
 $('#history-filter').onchange = () => loadHistory(0);
 $('#history-prev').onclick = () => loadHistory(Math.max(0,historyView.offset-historyPageSize));
 $('#history-next').onclick = () => loadHistory(historyView.offset+historyPageSize);
 $('#update-filter').onchange = renderUpdates;
-window.addEventListener('pagehide', clearKeyDraft);
-$('#save-api-key').onclick = () => $('#settings-form').requestSubmit();
-$('#remove-api-key').onclick = () => {
-  state.removeKey = !state.removeKey;
-  state.settingsDirty = true;
-  renderSettings();
-};
-for (const input of document.querySelectorAll('#settings-form select, #settings-form input')) {
-  const changed = () => {
-    updateModelFields();
-    updateControls();
-    state.settingsDirty = true;
-    $('#settings-status').textContent = '有未保存的更改';
-  };
-  input.onchange = changed;
-  if (input.type === 'number' || input.type === 'text' || input.type === 'password') input.oninput = changed;
+function renderSaveStatus() {
+  const label = $('#settings-status');
+  label.textContent = !state.settingsLoaded ? '尚未读取设置'
+    : state.saving ? '正在保存…'
+    : saveFailed ? '设置未保存，请重试'
+    : validationMessage || (state.settingsDirty ? '等待自动保存…' : editRevision ? '已自动保存' : '更改自动保存');
+  label.classList.toggle('error', Boolean(validationMessage || saveFailed));
+  $('#retry-settings').hidden = !saveFailed;
+  displayMessage('#unsaved-settings', saveFailed ? '部分设置未保存，请到「设置」重试。'
+    : validationMessage ? '请检查「设置」中的输入。' + validationMessage : '');
 }
 
-$('#settings-form').onsubmit = async event => {
-  event.preventDefault();
-  if ($('#save-settings').disabled) return;
-  const settings = {
+function readForm() {
+  const values = {
     recommend_hours: Number($('#recommend-hours').value),
     updates_hours: Number($('#updates-hours').value),
     use_codex_model: $('#use-codex-model').checked,
-    recommendation_count: Number($('#recommendation-count').value),
+    recommendation_count: $('#recommendation-count').valueAsNumber,
     min_stars: $('#min-stars').valueAsNumber,
-    repeat_days: Number.parseInt($('#repeat-days').value,10),
+    repeat_days: Number($('#repeat-days').value),
     work_days: $('#work-days').value === 'custom' ? $('#custom-days').valueAsNumber : Number($('#work-days').value),
     model_provider: $('#model-provider').value,
     codex_model: $('#codex-model').value || $('#custom-model').value.trim(),
-    api_model: $('#api-model').value.trim(),
+    api_model: $('#api-choice').value || $('#api-model').value.trim(),
     reasoning_effort: $('#reasoning-effort').value,
   };
+  // A partial number or a custom option awaiting input must not block other settings.
+  validationMessage = '';
+  function check(field, valid, message) {
+    if (valid) return;
+    values[field] = state.settings[field];
+    validationMessage ||= message;
+  }
   for (const provider of ['codex','openai']) {
     const field = provider === 'codex' ? 'codex_model' : 'api_model';
-    if (validModel(settings[field])) continue;
-    if (!settings.use_codex_model || settings.model_provider !== provider) {
-      settings[field] = state.settings[field];
-      continue;
+    const active = values.use_codex_model && values.model_provider === provider;
+    check(field, validModel(values[field]), active ? '请填写有效的模型 ID，切勿输入 API 密钥。' : '');
+  }
+  check('work_days', Number.isInteger(values.work_days) && values.work_days >= 1 && values.work_days <= 365,
+    '工作分析范围需为 1–365 天的整数。');
+  check('repeat_days', repeatIntervals.has(values.repeat_days), '请选择重复推荐间隔。');
+  check('min_stars', Number.isSafeInteger(values.min_stars) && values.min_stars >= 0, '最低 Star 数需为非负整数，填 0 表示不限。');
+  check('recommendation_count', Number.isInteger(values.recommendation_count) && values.recommendation_count >= 1 && values.recommendation_count <= 30,
+    '推荐数量需为 1–30 的整数。');
+  for (const field of ['recommend_hours','updates_hours']) check(field, intervals.has(values[field]), '请选择支持的巡检周期。');
+  return values;
+}
+
+function flushPending() {
+  if (saveTimer !== undefined) return saveSettings();
+}
+
+async function saveSettings(withKey = false) {
+  window.clearTimeout(saveTimer);
+  saveTimer = undefined;
+  if (!state.settingsLoaded) return;
+  if (state.saving || snapshotRequest || !state.connected) {
+    if (!withKey) saveQueued = true;
+    return;
+  }
+  saveQueued = false;
+  const revision = editRevision;
+  const values = readForm();
+  const changed = Object.keys(values).some(field => values[field] !== state.settings[field]);
+  if (!withKey && !changed && !saveFailed) {
+    state.settingsDirty = Boolean(validationMessage);
+    renderSaveStatus();
+    updateControls();
+    return;
+  }
+  // Only the dedicated key button can send or remove credentials.
+  const key = withKey ? $('#api-key').value.trim() : '';
+  if (withKey) {
+    if (state.removeKey) values.remove_api_key = true;
+    else if (!/^sk-[!-~]{1,315}$/.test(key)) {
+      notice('请填写 sk- 开头的 API Key，不能含空格，最多 318 个字符。', true);
+      $('#api-key').focus();
+      if (changed) void saveSettings();
+      return;
     }
-    notice('请填写有效的模型 ID，切勿输入 API 密钥。', true);
-    $(provider === 'codex' ? '#custom-model' : '#api-model').focus();
-    return;
   }
-  if (!Number.isInteger(settings.work_days) || settings.work_days < 1 || settings.work_days > 365) {
-    notice('工作分析范围需为 1–365 天的整数。', true);
-    $('#custom-days').focus();
-    return;
-  }
-  if (!repeatIntervals.has(settings.repeat_days)) {
-    notice('请选择重复推荐间隔。', true);
-    return;
-  }
-  if (!Number.isSafeInteger(settings.min_stars) || settings.min_stars < 0) {
-    notice('最低 Star 数需为非负整数，填 0 表示不限。', true);
-    $('#min-stars').focus();
-    return;
-  }
-  if (!Number.isInteger(settings.recommendation_count) || settings.recommendation_count < 1 || settings.recommendation_count > 30) {
-    notice('推荐数量需为 1–30 的整数。', true);
-    $('#recommendation-count').focus();
-    return;
-  }
-  if (!intervals.has(settings.recommend_hours) || !intervals.has(settings.updates_hours)) {
-    notice('请选择支持的巡检周期。', true);
-    return;
-  }
-  const api = settings.use_codex_model && settings.model_provider === 'openai';
-  const key = api ? $('#api-key').value.trim() : '';
-  if (key && !/^sk-[!-~]{1,315}$/.test(key)) {
-    notice('请填写 sk- 开头的 API Key，不能含空格，最多 318 个字符。', true);
-    $('#api-key').focus();
-    return;
-  }
-  if (api && !key && state.removeKey) settings.remove_api_key = true;
   state.saving = true;
-  renderSettings();
-  $('#settings-status').textContent = '正在保存…';
+  state.savingKey = withKey;
+  renderSaveStatus();
+  updateControls();
   try {
-    if (key) settings.api_key_encrypted = await encryptKey(key);
-    const response = await call('radar_settings', settings);
+    if (key) values.api_key_encrypted = await encryptKey(key);
+    const response = await call('radar_settings', values);
     if (!isRecord(response.settings) || (key && response.api_key_source !== 'saved')
-      || (settings.remove_api_key && !['env','none'].includes(response.api_key_source))) {
-      throw new Error('未收到保存确认，请刷新页面核对。');
+      || (values.remove_api_key && !['env','none'].includes(response.api_key_source))) {
+      throw new Error('未收到保存确认');
     }
-    clearKeyDraft();
+    if (withKey) {
+      clearKeyDraft();
+      resetCatalog();
+      state.catalogRevision = response.catalog_revision;
+      notice(key ? 'API Key 已保存。' : '已移除本机保存的 API Key。');
+    }
     acceptKeyStatus(response);
+    const previousMinimum = state.settings.min_stars;
     state.settings = normalizeSettings(response.settings);
-    renderCandidates();
-    state.settingsDirty = false;
-    notice(key ? 'API Key 和运行设置已保存。' : settings.remove_api_key ? '已移除本机保存的 API Key。' : '运行设置已保存。');
-  } catch (error) {
-    if (key) {
-      notice(window.crypto?.subtle ? '密钥保存失败，请刷新后重试。' : '当前窗口不支持加密，密钥未发送。请更新客户端或使用本机环境变量。', true);
-    } else notice(error.message || '设置保存失败，请重试。', true);
+    if (previousMinimum !== state.settings.min_stars) renderCandidates();
+    saveFailed = false;
+    state.settingsDirty = revision !== editRevision || Boolean(validationMessage);
+  } catch {
+    if (withKey) notice(window.crypto?.subtle ? '密钥保存失败，请重试。' : '当前窗口不支持加密，密钥未发送。请更新客户端或使用本机环境变量。', true);
+    if (changed || !withKey) {
+      state.settingsDirty = true;
+      saveFailed = true;
+    }
   } finally {
-    state.saving = false;
-    renderSettings();
+    state.saving = state.savingKey = false;
+    renderSettings(!withKey);
+    if (saveQueued) void saveSettings();
+    else if (!$('[data-panel="settings"]').hidden && !state.settingsDirty) void loadModels();
     queueRefresh(state.connected ? undefined : nextRetry);
   }
+}
+
+window.addEventListener('pagehide', () => { flushPending(); clearKeyDraft(); });
+$('#settings-form').onsubmit = event => { event.preventDefault(); return flushPending(); };
+$('#retry-settings').onclick = () => saveSettings();
+$('#save-api-key').onclick = () => saveSettings(true);
+$('#remove-api-key').onclick = () => {
+  state.removeKey = !state.removeKey;
+  updateModelFields();
+  updateControls();
 };
+$('#api-key').oninput = $('#api-key').onchange = () => {
+  renderKeyField(!$('#key-field').hidden);
+  updateControls();
+};
+for (const input of document.querySelectorAll('#settings-form select, #settings-form input:not([type=password])')) {
+  function changed(delay) {
+    if (!state.settingsLoaded || state.savingKey) return;
+    editRevision++;
+    state.settingsDirty = true;
+    validationMessage = '';
+    if (input.id === 'model-provider' || input.id === 'use-codex-model') {
+      if (catalogBusy) apiRequested = false;
+      catalogRequest++;
+      catalogBusy = false;
+      modelStatus();
+    }
+    updateModelFields();
+    renderSaveStatus();
+    updateControls();
+    window.clearTimeout(saveTimer);
+    saveQueued = false;
+    if (delay) saveTimer = window.setTimeout(() => saveSettings(), 400);
+    else return saveSettings();
+  }
+  input.onchange = () => changed(false);
+  if (input.type === 'number' || input.type === 'text') {
+    input.oninput = () => changed(true);
+    input.onblur = flushPending;
+  }
+}
 
 render();
 if (embedded) await snapshot();

@@ -84,6 +84,43 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.call('radar_history',**kwargs)
 
+    def test_count_distinct_recommendation_rounds_and_feedback(self):
+        def counts():
+            return {item['full_name'].lower():item['times_recommended']
+                    for item in self.call('radar_history')['items']}
+        first = self.report(4, 'A/B', 'a/b', 'c/d')
+        rec_history.record_report(self.state, first)
+        rec_history.record_report(self.state, first)
+        self.assertEqual(counts(), {'a/b':1, 'c/d':1})
+        self.call('radar_feedback', repo='a/b', dismissed=True)
+        rec_history.record_report(self.state, self.report(3, 'A/B', 'C/D'))
+        self.assertEqual(self.call('radar_history',filter='dismissed')['items'][0]['times_recommended'],1)
+        self.call('radar_feedback', repo='a/b', dismissed=False)
+        rec_history.record_report(self.state, dict(self.report(2, 'a/b'),repeat_days=7))
+        self.assertEqual(counts(), {'a/b':1, 'c/d':2})
+        rec_history.record_report(self.state, self.report(1,'a/b'))
+        rec_history.feedback(self.state,'a/b','accepted')
+        self.assertEqual(counts(), {'a/b':2, 'c/d':2})
+        rec_history.feedback(self.state,'a/b','shown')
+        self.assertEqual(counts(), {'a/b':3, 'c/d':2})
+
+    def test_legacy_counts_use_distinct_stamps_without_recounting(self):
+        atomic_json(self.path,{'a/b':{'at':self.stamp(4)},'c/d':{'at':self.stamp(7)}})
+        atomic_json(self.path,{'a/b':{'at':self.stamp(2)},'c/d':{'at':self.stamp(3)},
+                               'e/f':{'feedback':'accepted'},'g/h':{'at':self.stamp(6),'times_recommended':'bad'}})
+        atomic_json(self.state/'reports/recommend.json',self.report(4,'A/B','a/b','x/y'))
+        atomic_json(self.state/'reports/recommend.json',self.report(2,'a/b','C/D','X/Y'))
+        for _ in range(2):
+            rows = self.call('radar_history')['items']
+            self.assertEqual({r['full_name'].lower():r['times_recommended'] for r in rows},
+                             {'a/b':2,'c/d':3,'e/f':None,'g/h':1,'x/y':2})
+        self.assertNotIn('times_recommended',rec_history.stored(self.state)['a/b'])
+        self.call('radar_feedback',repo='a/b',dismissed=True)
+        self.call('radar_feedback',repo='a/b',dismissed=False)
+        self.assertEqual(rec_history.history(self.state)['a/b']['times_recommended'],2)
+        rec_history.record_report(self.state,self.report(1,'a/b'))
+        self.assertEqual(rec_history.history(self.state)['a/b']['times_recommended'],3)
+
     def test_implicit_and_explicit_work_period(self):
         rows=[dict(id=str(n),thread_name=title,updated_at=self.stamp(n))
               for n,title in [(1,'PDF'),(5,'research'),(8,'video')]]

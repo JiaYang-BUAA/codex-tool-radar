@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -80,9 +81,15 @@ def load_settings(home, *, warnings=None):
 
 
 def task_name(home):
-    import hashlib
     digest = hashlib.sha256(str(Path(home).resolve()).casefold().encode()).hexdigest()[:12]
     return 'CodexToolRadar-' + digest
+
+
+def _task_target(home, root):
+    # Compare registration targets without exposing local paths in the dashboard.
+    parts = [task_name(home), str(Path(root).resolve()),
+             str(Path(sys.executable).with_name('pythonw.exe').resolve())]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
 def _ps_quote(value):
@@ -160,11 +167,31 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
                 old_key = path.read_bytes()
             except FileNotFoundError:
                 old_key = None
-        register = configure or configure_windows_task
-        info = register(home, root, bool(recommend_hours or updates_hours))
+        # An ordinary edit must not restart the 15-minute trigger on every autosave.
+        info_path = state/'schedule-info.json'
+        recovery = []
+        try:
+            info = read_json(info_path, {}, warnings=recovery)
+        except (ValueError, OSError):
+            info = {}
+        enabled = bool(recommend_hours or updates_hours)
+        was_enabled = bool(previous.get('recommend_hours') or previous.get('updates_hours'))
+        target = _task_target(home, root) if enabled or was_enabled else None
+        update_task = (previous.get('recommend_hours') != recommend_hours
+                       or previous.get('updates_hours') != updates_hours
+                       or not isinstance(info, dict) or info.get('registered') is not enabled or bool(recovery)
+                       or (enabled and info.get('target') != target))
+
+        def register(active):
+            result = (configure or configure_windows_task)(home, root, active)
+            return {**result, 'target': target} if active else result
+
+        if update_task:
+            info = register(enabled)
         try:
             # Settings are the commit point. A tick can use only saved choices.
-            atomic_json(state/'schedule-info.json', info)
+            if update_task:
+                atomic_json(info_path, info)
             if sealed_key is not None:
                 if sealed_key:
                     _replace(path, sealed_key)
@@ -180,9 +207,9 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
                         _replace(path, old_key)
                 raise
         except (OSError, ValueError):
-            enabled = bool(previous.get('recommend_hours') or previous.get('updates_hours'))
-            restored = register(home, root, enabled)
-            atomic_json(state/'schedule-info.json', restored)
+            if update_task:
+                restored = register(was_enabled)
+                atomic_json(info_path, restored)
             raise
     return {'settings': values, 'scheduler': info}
 
@@ -242,7 +269,7 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
         if action == 'updates': command.extend(['--limit', '4'])
         if action == 'context': command.extend(['--days', '14', '--limit', '30'])
         try:
-            # Recommendation may include two model passes plus GitHub verification.
+            # At most three model passes plus bounded GitHub verification.
             # Keep the outer budget above the model adapter's own bounded timeout.
             options = {'capture_output': True, 'text': True, 'encoding': 'utf-8',
                        'timeout': 900 if action == 'recommend' else 360, 'cwd': str(root)}

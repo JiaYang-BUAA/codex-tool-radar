@@ -41,6 +41,36 @@ def dismissed(records):
     return sorted(repo for repo, item in records.items() if item.get('feedback') == 'rejected')
 
 
+def _backfill_counts(state, records, reports):
+    """Old releases saved only the most recent time. Count distinct retained rounds."""
+    legacy = {}
+    for repo, item in records.items():
+        count = item.get('times_recommended')
+        if type(count) is not int or count < 1:
+            stamp = _time(item.get('at'))
+            legacy[repo] = {stamp} if stamp else set()
+    if not legacy:
+        return
+    try:
+        previous = read_json(state/'recommendations.json.bak', {})
+    except (OSError, ValueError):
+        previous = {}
+    for name, item in previous.items():
+        repo = _repo(name)
+        if repo in legacy and isinstance(item, dict) and (stamp := _time(item.get('at'))):
+            legacy[repo].add(stamp)
+    for report in reports:
+        stamp = _time(report.get('generated_at'))
+        if stamp and isinstance(report.get('candidates'), list):
+            for row in report['candidates']:
+                if isinstance(row, dict) and (repo := _repo(row.get('full_name'))) in legacy:
+                    legacy[repo].add(stamp)
+    for repo, stamps in legacy.items():
+        # Newer reports are counted by _merge, together with their metadata.
+        last = _time(records[repo].get('at'))
+        records[repo]['times_recommended'] = sum(t <= last for t in stamps) if last else 0
+
+
 def _merge(records, report):
     """Only final selections count. Do not store prompts, work titles or README excerpts."""
     stamp = _time(report.get('generated_at'))
@@ -60,6 +90,7 @@ def _merge(records, report):
             continue
         stars = row.get('stargazers_count')
         records[repo] = {**old, 'feedback':old.get('feedback', 'shown'), 'at':stamp.isoformat(),
+                         'times_recommended':old.get('times_recommended', 0) + 1,
                          'full_name':name, 'project_name':str(row.get('project_name') or name.split('/')[1])[:150],
                          'project_description':str(row.get('project_description') or row.get('description') or '')[:500],
                          'stargazers_count':stars if type(stars) is int and stars >= 0 else None}
@@ -69,11 +100,15 @@ def history(state):
     records = stored(state)
     # Older releases kept only the current report and its backup. Import on read,
     # then persist both on the next successful recommendation or feedback change.
+    reports = []
     for name in ('recommend.json.bak', 'recommend.json'):
         try:
             report = read_json(state/'reports'/name, {}, max_bytes=20_000_000)
         except (OSError, ValueError):
             continue
+        reports.append(report)
+    _backfill_counts(state, records, reports)
+    for report in reports:
         _merge(records, report)
     return records
 
@@ -109,6 +144,7 @@ def feedback(state, name, value, *, existing_only=False):
     record = records.setdefault(repo, {'full_name':name})
     if not existing_only and (value == 'shown' or not record.get('at')):
         record['at'] = datetime.now(timezone.utc).isoformat()
+        record['times_recommended'] = record.get('times_recommended', 0) + 1
     if value == 'rejected' and record.get('feedback') == 'accepted':
         record['was_accepted'] = True
     if existing_only and value == 'shown':
@@ -137,5 +173,6 @@ def page(state, offset=0, limit=30, filter='all'):
         items.append({'full_name':name, 'project_name':item.get('project_name') or name.split('/')[1],
                       'project_description':item.get('project_description') or '',
                       'project_url':'https://github.com/'+name, 'stargazers_count':item.get('stargazers_count'),
+                      'times_recommended':item.get('times_recommended') or None,
                       'at':stamp.isoformat() if stamp else None, 'feedback':item.get('feedback','shown')})
     return {'items':items,'total':len(entries)}

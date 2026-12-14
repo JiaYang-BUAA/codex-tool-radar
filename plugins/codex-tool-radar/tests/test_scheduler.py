@@ -33,6 +33,47 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): save_settings(self.home,self.root,12,24,configure=fail)
         self.assertEqual(6,load_settings(self.home)['recommend_hours'])
 
+    def test_autosave_skips_unchanged_task_but_tracks_schedule_and_plugin_path(self):
+        calls = []
+        def configure(home, root, active):
+            calls.append((root, active))
+            return {'registered': active}
+        def save(root, hours, **edits):
+            return save_settings(self.home, root, hours, 0, configure=configure, **edits)
+
+        # Existing disabled registrations predate the target digest.
+        info = self.home/'tool-radar/schedule-info.json'
+        atomic_json(info, {'registered': False})
+        save(self.root, 0, work_days=30)
+        save(self.root, 0, min_stars=250)
+        self.assertEqual([], calls)
+        self.assertEqual(250, load_settings(self.home)['min_stars'])
+        registered = save(self.root, 6)['scheduler']
+        self.assertEqual(registered, save(self.root, 6, recommendation_count=12)['scheduler'])
+        save(self.root, 12)
+        new_root = self.root/'next'
+        save(new_root, 12)
+        save(new_root, 12, use_codex_model=False)
+        save(new_root, 0)
+        save(new_root, 0, work_days=14)
+        self.assertEqual([(self.root, True), (self.root, True),
+                          (new_root, True), (new_root, False)], calls)
+
+    def test_ordinary_autosave_failure_leaves_task_and_settings_untouched(self):
+        self.enable()
+        old = load_settings(self.home)
+        info = self.home/'tool-radar/schedule-info.json'
+        before = info.read_bytes()
+        with patch('radar.scheduler.configure_windows_task') as configure, \
+             patch('radar.scheduler.atomic_json', side_effect=OSError('disk full')) as write, \
+             self.assertRaises(OSError):
+            save_settings(self.home, self.root, 6, 24, min_stars=250)
+        configure.assert_not_called()
+        write.assert_called_once()
+        self.assertEqual('settings.json', write.call_args.args[0].name)
+        self.assertEqual(old, load_settings(self.home))
+        self.assertEqual(before, info.read_bytes())
+
     def test_registration_reverted_when_settings_cannot_commit(self):
         self.enable()
         registrations = []
