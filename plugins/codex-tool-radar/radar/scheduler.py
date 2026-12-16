@@ -12,6 +12,7 @@ import sys
 
 from .model_config import key_path, validate_min_stars, MESSAGES, MODEL_DEFAULTS, ModelError, model_options, without_api_credentials
 from .rec_history import windows
+from . import retry
 from .state import _replace, atomic_json, read_json
 
 INTERVALS = (0, 6, 12, 24, 72, 168)
@@ -59,14 +60,14 @@ def process_lock(path):
         handle.close()
 
 
-def load_settings(home, *, warnings=None):
+def load_settings(home, *, warnings=None, catalog=None):
     recovery = []
     data = read_json(Path(home)/'tool-radar'/'settings.json', {}, warnings=recovery)
     settings = {key: value if type(value := data.get(key, 0)) is int and value in INTERVALS else 0
                 for key in ('recommend_hours', 'updates_hours')}
     # A legacy scheduled check with no explicit choice must not start using credits.
     settings['use_codex_model'] = data.get('use_codex_model', not settings['recommend_hours']) is True
-    settings.update(model_options(data))
+    settings.update(model_options(data, home, strict=False, catalog=catalog))
     settings.update(windows(data))
     settings['min_stars'] = validate_min_stars(data.get('min_stars', 0))
     count = data.get('recommendation_count', 8)
@@ -152,7 +153,7 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
             if use_codex_model is None or recommendation_count is None:
                 raise
             previous = {}
-        values.update(model_options(previous | model_fields))
+        values.update(model_options(previous | model_fields, home, strict='reasoning_effort' in model_fields))
         periods = {'work_days':work_days, 'repeat_days':repeat_days}
         values.update(windows(previous | {k:v for k,v in periods.items() if v is not None}))
         values['min_stars'] = validate_min_stars(previous.get('min_stars', 0) if min_stars is None else min_stars)
@@ -246,8 +247,11 @@ def _read_runs(state, instant):
     return runs
 
 
-def run_action(home, root, action, query=None, runner=subprocess.run, *, scheduled_at=None):
+def run_action(home, root, action, query=None, runner=subprocess.run, *, scheduled_at=None,
+               run_id=None, resume_id=None):
     if action not in ACTIONS: raise ValueError('Unknown action')
+    if resume_id is not None and (action != 'recommend' or scheduled_at is not None or not retry.valid_id(resume_id)):
+        raise ModelError('resume_invalid')
     home, root = Path(home), Path(root)
     state = home/'tool-radar'
     with process_lock(state/'run.lock'):
@@ -260,11 +264,26 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
             prior = entry.get('deferred_at') or entry.get('started_at')
             if not hours or (prior and (instant - datetime.fromisoformat(prior)).total_seconds() < hours * 3600):
                 return None
+        if resume_id is not None:
+            prior = retry.status(state, runs.get(action), load_settings(home))
+            if not prior or prior.get('resume_id') != resume_id:
+                raise ModelError('resume_invalid')
         runs[action] = {'started_at': instant.isoformat(), 'status': 'running'}
+        if action == 'recommend':
+            run_id = run_id or os.urandom(16).hex()
+            if not retry.valid_id(run_id):
+                raise ValueError('Invalid recommendation ID')
+            runs[action]['run_id'] = run_id
+            if resume_id:
+                runs[action]['resume_source'] = resume_id
         atomic_json(state/'schedule-runs.json', runs)
         executable = Path(sys.executable)
         if executable.name.lower() == 'pythonw.exe': executable = executable.with_name('python.exe')
         command = [str(executable), '-X', 'utf8', str(root/'scripts'/'radar.py'), '--home', str(home), action]
+        if action == 'recommend':
+            command.extend(['--run-id', run_id])
+            if resume_id is not None:
+                command.extend(['--resume-id', resume_id])
         if action == 'discover': command.extend(['--query', query, '--limit', '12'])
         if action == 'updates': command.extend(['--limit', '4'])
         if action == 'context': command.extend(['--days', '14', '--limit', '30'])
@@ -287,13 +306,25 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
             report.setdefault('generated_at', now().isoformat())
             atomic_json(state/'reports'/(action+'.json'), report)
             runs[action].update(status='completed', completed_at=now().isoformat())
+            if action == 'recommend':
+                code = report.get('partial_error')
+                if isinstance(code, str) and code in MESSAGES:
+                    runs[action].update(status='partial', stage=retry.progress(state, run_id), error_code=code)
+                else:
+                    retry.clear(state)
             atomic_json(state/'schedule-runs.json', runs)
             return report
         except Exception as exc:
             runs[action].update(status='failed', completed_at=now().isoformat())
+            if action == 'recommend':
+                runs[action]['stage'] = retry.progress(state, run_id)
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    exc = ModelError('run_timeout')
+                if isinstance(exc, ModelError):
+                    runs[action]['error_code'] = exc.code
             atomic_json(state/'schedule-runs.json', runs)
             if isinstance(exc, ModelError):
-                raise
+                raise exc from None
             raise RuntimeError('Tool radar check did not complete') from None
 
 
@@ -310,7 +341,7 @@ def tick(home, root, runner=subprocess.run, clock=None):
                 try:
                     result = run_action(home, root, action, runner=runner, scheduled_at=clock or now())
                     if result is not None:
-                        completed.append({'action': action, 'status': 'completed'})
+                        completed.append({'action': action, 'status': 'partial' if result.get('partial_error') else 'completed'})
                 except BusyError:
                     return {'status': 'busy', 'actions': completed}
                 except RuntimeError:

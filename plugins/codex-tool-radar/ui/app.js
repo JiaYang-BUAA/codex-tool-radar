@@ -1,20 +1,23 @@
 import {App,applyDocumentTheme,applyHostStyleVariables} from '@modelcontextprotocol/ext-apps';
 import {OpenAIExtensions} from '@openai/mcp-extensions/app';
-const version = '0.8.3';
+const version = '0.9.2';
 const app = new App({name: 'codex-tool-radar', version}, {}, {autoResize: false});
 new OpenAIExtensions(app);
 const defaultModel = 'gpt-6.2-sol';
-const efforts = {low:'低', medium:'中', high:'高', xhigh:'超高'};
+const efforts = {default:'模型默认', none:'关闭推理', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'超高', max:'极高（max）'};
+const standardEfforts = ['low', 'medium', 'high', 'xhigh'];
 const defaultSettings = {
   recommend_hours: 0, updates_hours: 0, use_codex_model: true, recommendation_count: 8, min_stars: 0, work_days: 7, repeat_days: 0,
   model_provider: 'codex', codex_model: defaultModel, api_model: defaultModel, reasoning_effort: 'high',
 };
 const state = {
   reports: {},
+  recommendationRun: null,
   dismissed: new Set(),
   updatingFeedback: false,
   settings: {...defaultSettings},
   codexModels: [],
+  effortOptions: {},
   apiKeySource: 'none',
   removeKey: false,
   connected: false,
@@ -203,6 +206,54 @@ $('#copy-install').onclick = async () => {
   result.hidden = false;
 };
 
+const channelLabels = new Map([
+  ['recent','近期工作'], ['long_term','长期关注'], ['trending','热门新项目'], ['tools','工具增强'],
+]);
+const stageLabels = new Map([
+  ['selected','已推荐'], ['not_selected','未入选'], ['filtered','已过滤'],
+  ['unverified','未核实'], ['queued','待核实'], ['verified','已核实'],
+]);
+function channelNames(channels) {
+  if (!Array.isArray(channels)) return [];
+  return [...new Set(channels.map(key => channelLabels.get(key)).filter(Boolean))];
+}
+
+function renderDiscoveryLog() {
+  const list = $('#discovery-log');
+  const log = state.reports.recommend?.discovery_log;
+  if (!$('#discovery').open || !Array.isArray(log)) return;
+  const search = $('#discovery-query').value.trim().toLowerCase();
+  const fragment = document.createDocumentFragment();
+  for (const entry of log) {
+    if (!nonempty(entry?.repo) || !entry.repo.toLowerCase().includes(search)) continue;
+    const row = el('div','discovery-entry');
+    const info = [stageLabels.get(entry.stage),...channelNames(entry.channels)].filter(Boolean);
+    row.append(el('strong','',entry.repo), el('span','',info.join(' · ')));
+    if (nonempty(entry.reason)) row.append(el('p','',entry.reason));
+    fragment.append(row);
+  }
+  if (!fragment.childElementCount) fragment.append(el('p','fineprint','本轮记录中没有匹配的仓库。'));
+  list.replaceChildren(fragment);
+  list.scrollTop = 0;
+}
+function renderDiscovery(report) {
+  const stats = report?.search_stats;
+  const info = [];
+  if (Number.isSafeInteger(stats?.titles_analyzed)) info.push('分析了 ' + stats.titles_analyzed + ' 个会话标题');
+  if (Number.isSafeInteger(stats?.pool_size)) info.push('候选仓库 ' + stats.pool_size + ' 个');
+  const hasLog = Array.isArray(report?.discovery_log) && report.discovery_log.length > 0;
+  if (hasLog && Number.isSafeInteger(report.discovery_log_total) && report.discovery_log_total > report.discovery_log.length) {
+    info.push('仅显示前 ' + report.discovery_log.length + ' 条记录');
+  }
+  $('#discovery').hidden = !hasLog && !info.length;
+  displayMessage('#discovery-stats',info.join(' · '));
+  $('#discovery-search').hidden = !hasLog;
+  if (hasLog) renderDiscoveryLog();
+  else $('#discovery-log').replaceChildren();
+}
+$('#discovery').ontoggle = renderDiscoveryLog;
+$('#discovery-query').oninput = renderDiscoveryLog;
+
 function candidateCard(c, history = false) {
   const row = el('article','candidate');
   const repo = repoName(c);
@@ -230,7 +281,16 @@ function candidateCard(c, history = false) {
   top.append(title,starCount(c));
   row.append(top);
   const description = nonempty(c.project_description) || nonempty(c.skill_description) || (c.skill_name ? '' : nonempty(c.description));
-  if (description || !history) row.append(el('p','candidate-description',description || '功能说明待补充'));
+  if (description || !history) {
+    const summary = el('p','candidate-description',description || '功能说明待补充');
+    const sources = channelNames(c.discovery_channels);
+    if (sources.length) {
+      const tag = el('span','candidate-source',sources[0]);
+      tag.title = sources.join(' · ');
+      summary.prepend(tag);
+    }
+    row.append(summary);
+  }
   const actions = el('div','candidate-actions');
   if (history) {
     const info = [repo !== candidateName(c) ? repo : '', c.at ? '上次推荐 '+date(c.at,true) : ''].filter(Boolean);
@@ -255,7 +315,17 @@ function candidateCard(c, history = false) {
     button.type = 'button';
     button.title = (dismissed ? '恢复推荐仓库 ' : '不再推荐仓库 ') + repo;
     button.setAttribute('aria-label',button.textContent+' · '+repo);
-    button.onclick = () => setDismissed(repo,!dismissed);
+    if (history && !dismissed) {
+      const accepted = c.feedback === 'accepted';
+      const useful = el('button','feedback-button useful'+(accepted ? ' restore' : ''),accepted ? '有用 ✓' : '有用');
+      useful.type = 'button';
+      useful.setAttribute('aria-pressed',String(accepted));
+      useful.setAttribute('aria-label','有用 · '+repo);
+      useful.title = accepted ? '撤销有用标记' : '将该项目作为长期关注的参考';
+      useful.onclick = () => setFeedback(repo,false,!accepted);
+      actions.append(useful);
+    }
+    button.onclick = () => setFeedback(repo,!dismissed);
     actions.append(button);
   }
   if (actions.childElementCount) row.append(actions);
@@ -321,17 +391,22 @@ function acceptDismissed(repos) {
   return changed;
 }
 
-async function setDismissed(repo,dismissed) {
+async function setFeedback(repo,dismissed,useful) {
   if (state.updatingFeedback || state.busy || state.saving || snapshotRequest || !state.connected) return;
   state.updatingFeedback = true;
   updateControls();
   try {
-    const data = await call('radar_feedback',{repo,dismissed});
+    const args = {repo,dismissed};
+    if (useful !== undefined) args.useful = useful;
+    const data = await call('radar_feedback',args);
+    if (useful !== undefined && data.feedback !== (useful ? 'accepted' : 'shown')) throw new Error('Feedback not confirmed');
     if (!Array.isArray(data.dismissed_repos)) throw new Error('Missing feedback');
     acceptDismissed(data.dismissed_repos);
     if (state.dismissed.has(repo.toLowerCase()) !== dismissed) throw new Error('Feedback not confirmed');
+    acceptRecommendationRun(data, true);
     renderCandidates();
-    notice(dismissed ? '已隐藏该仓库，可在推荐历史中恢复。' : '已恢复该仓库。');
+    if (useful !== undefined) notice(useful ? '已标记有用，将用于判断长期关注方向。' : '已撤销有用标记。');
+    else notice(dismissed ? '已隐藏该仓库，可在推荐历史中恢复。' : '已恢复该仓库。');
     if (historyVisible()) await loadHistory();
   } catch {
     notice('未确认偏好修改，请刷新页面核对。',true);
@@ -347,6 +422,63 @@ function modeLabel(provider, model, effort) {
   const label = provider === 'codex' ? 'Codex 模型分析' : 'OpenAI API';
   const strength = Object.hasOwn(efforts, effort) ? '推理强度 ' + efforts[effort] : '';
   return [label, nonempty(model), strength].filter(Boolean).join(' · ');
+}
+const recommendationStages = {
+  prepare: '读取工作记录', planning: '分析近期工作', search: 'GitHub 检索',
+  ranking: 'AI 筛选', extra_search: 'GitHub 补搜', extra_ranking: 'AI 补充筛选', saving: '保存推荐',
+};
+function recommendationRunning() {
+  return ['queued','running'].includes(state.recommendationRun?.status);
+}
+function acceptRecommendationRun(data, edited = false) {
+  // Settings and feedback replies can arrive while a more recent job is polling.
+  if (edited && state.busy) return;
+  if (Object.hasOwn(data, 'recommendation_run')) {
+    state.recommendationRun = isRecord(data.recommendation_run) ? data.recommendation_run : null;
+  } else if (edited && state.recommendationRun?.can_resume) {
+    state.recommendationRun = {...state.recommendationRun, can_resume:false};
+  }
+}
+function resumeToken() {
+  const r = state.recommendationRun;
+  return r?.can_resume === true && ['failed','partial'].includes(r.status) &&
+    ['search','ranking','extra_search','saving'].includes(r.resume_stage) && nonempty(r.resume_id) ? r.resume_id : null;
+}
+function renderRecommendationRun() {
+  const run = state.recommendationRun;
+  const running = recommendationRunning();
+  const partial = run?.status === 'partial';
+  const failed = run?.status === 'failed' || partial;
+  const report = state.reports.recommend;
+  const panel = $('#recommend-run');
+  panel.hidden = !running && !failed;
+  $('.recommend-total').hidden = !panel.hidden && !report;
+  $('#candidates').hidden = !panel.hidden && !report;
+  const label = running ? '生成中…' : failed ? '重新生成' : '生成推荐';
+  if ($('#recommend').textContent !== label) $('#recommend').textContent = label;
+  let retained = '';
+  if (!panel.hidden && report) {
+    const previousPartial = report.partial_error || report.errors?.some(e=>e?.code==='ranking_failed');
+    retained = (partial ? '已保留本轮已选项目' : previousPartial ? '当前显示上次的部分结果' : '当前显示上次成功结果') +
+      ' · ' + date(report.generated_at, true);
+  }
+  displayMessage('#retained-result', retained);
+  const resume = $('#resume-recommend');
+  resume.hidden = !resumeToken();
+  if (panel.hidden) return;
+  panel.classList.toggle('running', running);
+  panel.classList.toggle('failed', failed);
+  const stage = Object.hasOwn(recommendationStages, run.stage) ? recommendationStages[run.stage] : '生成推荐';
+  const when = failed && run.completed_at ? ' · ' + date(run.completed_at) : '';
+  displayMessage('#recommend-stage', running ? stage + '中…' : stage + '失败' + when);
+  displayMessage('#recommend-error', failed ? nonempty(run.error) || '本次未记录具体原因，请重新生成。' : '');
+  if (!resume.hidden) {
+    const title = run.resume_stage === 'saving' ? '仅重试保存' : '从 ' + recommendationStages[run.resume_stage] + '继续';
+    if (resume.textContent !== title) resume.textContent = title;
+    resume.title = run.resume_stage === 'saving' ? '仅保存已生成的结果，不再调用模型。' :
+      (run.resume_stage === 'search' ? '复用上次的工作分析' : '复用已核实的候选项目') +
+      (state.settings.model_provider === 'openai' ? '，后续 API 调用按量计费。' : '，后续分析消耗 Codex 额度。');
+  }
 }
 function recommendationStatus(report) {
   const stats = report.search_stats;
@@ -377,6 +509,7 @@ function recommendationStatus(report) {
 }
 function renderCandidates(){
   const report=state.reports.recommend;
+  renderDiscovery(report);
   const target=$('#candidates');
   const minimum = state.settings.min_stars;
   const original = (report?.candidates || []).filter(c => candidateName(c));
@@ -460,6 +593,26 @@ function modelStatus(text = '') {
   $('#model-status').textContent = text;
   $('#model-status').hidden = !text;
 }
+function fillEfforts(preferred = $('#reasoning-effort').value) {
+  const select = $('#reasoning-effort');
+  const provider = $('#model-provider').value;
+  const api = provider === 'openai';
+  const draft = $(api ? '#api-choice' : '#codex-model').value || $(api ? '#api-model' : '#custom-model').value.trim();
+  const model = validModel(draft) ? draft : state.settings[api ? 'api_model' : 'codex_model'];
+  const id = api ? model.replace(/-\d{4}-\d{2}-\d{2}$/, '') : model;
+  const options = state.effortOptions[provider]?.[id];
+  const order = Object.keys(efforts);
+  const supported = Array.isArray(options) ? order.filter(level => options.includes(level)) : [];
+  const levels = supported.length ? supported : standardEfforts;
+  select.title = supported.length ? '' : '通用档位，当前模型的支持情况尚未核实';
+  select.replaceChildren(...levels.map(level => {
+    const item = el('option', '', efforts[level]);
+    item.value = level;
+    return item;
+  }));
+  const target = order.indexOf(preferred && preferred !== 'default' ? preferred : 'high');
+  select.value = levels.filter(level => order.indexOf(level) <= target).at(-1) ?? levels[0];
+}
 function fillModels(api, selected) {
   const select = $(api ? '#api-choice' : '#codex-model');
   const ids = new Set(api ? apiModels : [defaultModel, ...state.codexModels]);
@@ -514,9 +667,19 @@ async function loadModels(refresh = false) {
     const ids = Array.isArray(result.models) ? [...new Set(result.models.filter(validModel))] : [];
     if (ids.length) {
       if (api) apiModels = ids;
-      else state.codexModels = ids;
+      else {
+        state.codexModels = ids;
+        if (isRecord(result.efforts)) state.effortOptions.codex = result.efforts;
+        const current = $('#codex-model').value;
+        if (current && !ids.includes(current)) $('#custom-model').value = current;
+      }
       // Read the selection after the request so a new choice or custom draft survives.
       fillModels(api, $(api ? '#api-choice' : '#codex-model').value);
+      if (!api) {
+        fillEfforts();
+        updateModelFields();
+        if (!state.settingsDirty && state.settings.reasoning_effort !== $('#reasoning-effort').value) await snapshot();
+      }
     }
     const kept = api ? apiModels.length : state.codexModels.length;
     const error = result.error || (!ids.length && '未读取到可用模型。');
@@ -606,10 +769,88 @@ function renderNextMode() {
   next.hidden = !state.settingsLoaded;
   last.hidden = !report || (state.settingsLoaded && same);
 }
+const interestModes = new Map([['auto','自动'],['pin','优先'],['off','关闭']]);
+const interestDraft = new Map();
+let interestSaving = false, interestFailed = false, interestRevision = 0;
+
+function renderInterests(items) {
+  const options = Array.isArray(items) ? items.filter(item =>
+    nonempty(item?.id) && nonempty(item.label) && interestModes.has(item.mode)) : [];
+  $('#interests').hidden = !options.length;
+  const list = $('#interest-list');
+  // Stable controls keep keyboard focus through autosaves and background refreshes.
+  const controls = [...list.querySelectorAll('select')];
+  if (controls.length !== options.length || options.some((item,i) => item.id !== controls[i].dataset.interest)) {
+    list.replaceChildren(...options.map(item => {
+      const label = el('label');
+      const select = el('select');
+      select.dataset.interest = item.id;
+      for (const [value,name] of interestModes) {
+        const option = el('option','',name);
+        option.value = value;
+        select.append(option);
+      }
+      select.onchange = () => {
+        select.dataset.mode = select.value;
+        interestDraft.set(item.id,select.value);
+        return saveInterests();
+      };
+      label.append(el('span'),select);
+      return label;
+    }));
+  }
+  options.forEach((item,i) => {
+    const label = list.children[i];
+    label.firstChild.textContent = item.label;
+    const control = label.lastChild;
+    control.dataset.mode = control.value = interestDraft.get(item.id) || item.mode;
+  });
+}
+
+async function saveInterests() {
+  if (interestSaving || !interestDraft.size) return;
+  interestSaving = true;
+  interestFailed = false;
+  const status = $('#interest-status');
+  status.textContent = '正在保存…';
+  status.classList.remove('error');
+  $('#retry-interests').hidden = true;
+  renderSaveStatus();
+  updateControls();
+  try {
+    while (interestDraft.size) {
+      const pending = [...interestDraft];
+      const response = await call('radar_interests',{modes:Object.fromEntries(pending)});
+      const {interests} = response;
+      if (!Array.isArray(interests) || pending.some(([id,mode]) =>
+          !interests.some(item => item?.id === id && item.mode === mode))) throw new Error('未确认保存');
+      interestRevision++;
+      acceptRecommendationRun(response, true);
+      for (const [id,mode] of pending) {
+        if (interestDraft.get(id) === mode) interestDraft.delete(id);
+      }
+      renderInterests(interests);
+    }
+    status.textContent = '已自动保存';
+  } catch {
+    interestFailed = true;
+    status.textContent = '未保存，请重试';
+    status.classList.add('error');
+    $('#retry-interests').hidden = false;
+  } finally {
+    interestSaving = false;
+    renderSaveStatus();
+    updateControls();
+  }
+}
+$('#retry-interests').onclick = saveInterests;
+
 function updateControls() {
   updateHistoryControls();
+  renderRecommendationRun();
   const pending = state.busy || state.saving || state.updatingFeedback || Boolean(snapshotRequest);
   $('#refresh').disabled = pending || !embedded;
+  $('#retry-interests').disabled = !state.connected || interestSaving;
   $('#retry-settings').disabled = state.saving || !state.connected || !state.settingsLoaded;
   for (const button of document.querySelectorAll('[data-model-refresh]')) {
     button.disabled = catalogBusy || state.saving || !state.connected || !state.settingsLoaded;
@@ -620,9 +861,10 @@ function updateControls() {
   saveKey.disabled = state.saving || !state.connected || !state.settingsLoaded || Boolean(snapshotRequest) || $('#key-field').hidden || !keyChanged;
   saveKey.textContent = state.savingKey ? '保存中…' : state.removeKey ? '确认移除' : '保存';
   for (const button of document.querySelectorAll('[data-run]')) {
-    button.disabled = pending || !state.connected || !lastRead ||
-      (button.dataset.run === 'recommend' && (!state.settingsLoaded || state.settingsDirty || missingApiKey()));
+    button.disabled = pending || recommendationRunning() || !state.connected || !lastRead ||
+      (button.dataset.run === 'recommend' && (!state.settingsLoaded || state.settingsDirty || interestDraft.size || missingApiKey()));
   }
+  $('#resume-recommend').disabled = $('#recommend').disabled || !resumeToken();
   $('#custom-range').hidden = $('#work-days').value !== 'custom';
   for (const control of document.querySelectorAll('#settings-form select, #settings-form input, #remove-api-key')) {
     control.disabled = state.savingKey || !state.settingsLoaded || (control.id === 'api-key' && state.removeKey) || Boolean(control.closest('#settings-form [hidden]'));
@@ -639,7 +881,7 @@ function renderSettings(keepForm = false) {
     $('#use-codex-model').checked = state.settings.use_codex_model;
     $('#model-provider').value = state.settings.model_provider;
     populateModels();
-    $('#reasoning-effort').value = state.settings.reasoning_effort;
+    fillEfforts(state.settings.reasoning_effort);
     $('#recommend-hours').value = String(state.settings.recommend_hours);
     $('#updates-hours').value = String(state.settings.updates_hours);
   }
@@ -668,11 +910,12 @@ function isRecord(value) {
   return value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function acceptSnapshot(data) {
+function acceptSnapshot(data, readRevision = interestRevision) {
   if (!isRecord(data?.reports)) throw new Error('工作台数据不完整');
   const warnings = Array.isArray(data.warnings) ? data.warnings.filter(nonempty) : [];
   const legacySettingsError = nonempty(data.scheduler?.error);
   if (legacySettingsError) warnings.push(legacySettingsError);
+  if (!interestDraft.size && readRevision === interestRevision) renderInterests(data.interests);
   const reports = {...data.reports};
   const collections = {
     recommend: 'candidates',
@@ -696,6 +939,7 @@ function acceptSnapshot(data) {
   const dismissedChanged = Array.isArray(data.dismissed_repos) && acceptDismissed(data.dismissed_repos);
   const settings = data.settings;
   state.codexModels = Array.isArray(data.codex_models) ? data.codex_models.filter(validModel) : [];
+  state.effortOptions = isRecord(data.effort_options) ? data.effort_options : {};
   const previousKey = state.apiKeySource;
   acceptKeyStatus(data);
   if (previousKey !== state.apiKeySource || state.catalogRevision !== data.catalog_revision) {
@@ -713,6 +957,7 @@ function acceptSnapshot(data) {
   // Avoid replacing hundreds of list rows on an unchanged background read.
   const changed = !lastRead || dismissedChanged || previousMinimum !== state.settings.min_stars || JSON.stringify(reports) !== JSON.stringify(state.reports);
   state.reports = reports;
+  acceptRecommendationRun(data);
   if (changed) render();
   else renderSettings();
   lastRead = Date.now();
@@ -731,7 +976,7 @@ function queueRefresh(delay) {
   window.clearTimeout(refreshTimer);
   if (!embedded || document.hidden || state.busy || state.saving || snapshotRequest) return;
   const scheduled = state.settings.recommend_hours || state.settings.updates_hours;
-  refreshTimer = window.setTimeout(snapshot, delay ?? (scheduled ? 30000 : 60000));
+  refreshTimer = window.setTimeout(snapshot, delay ?? (recommendationRunning() ? 4000 : scheduled ? 30000 : 60000));
 }
 
 function updateConnection(label, online) {
@@ -777,9 +1022,10 @@ async function readSnapshot() {
     theme(app.getHostContext());
     if (lastRead !== previousRead) return;
   }
+  const readRevision = interestRevision;
   const data = await call('radar_snapshot');
   if (!state.connected) throw new Error('连接中断');
-  acceptSnapshot(data);
+  acceptSnapshot(data, readRevision);
 }
 
 function snapshot() {
@@ -818,7 +1064,7 @@ function snapshot() {
 document.addEventListener('visibilitychange', () => {
   window.clearTimeout(refreshTimer);
   if (document.hidden) { flushPending(); return; }
-  if (!state.connected || !$('#connection-error').hidden || Date.now() - lastRead >= 15000) void snapshot();
+  if (recommendationRunning() || !state.connected || !$('#connection-error').hidden || Date.now() - lastRead >= 15000) void snapshot();
   else queueRefresh();
 });
 
@@ -833,7 +1079,7 @@ $('#refresh').onclick = async () => {
   }
 };
 
-async function waitForJob(id) {
+async function waitForJob(id, action) {
   // The backend allows up to 15 minutes for a model-based recommendation.
   const deadline = Date.now() + 16 * 60000;
   for (let attempt = 0; ; attempt++) {
@@ -843,6 +1089,13 @@ async function waitForJob(id) {
     }
     const job = await call('radar_job', {job_id: id});
     if (job.status === 'completed') return job;
+    if (action === 'recommend') {
+      if (job.status === 'failed' || job.status === 'partial') return job;
+      if (job.stage && job.stage !== state.recommendationRun?.stage) {
+        state.recommendationRun = {status:'running', stage:job.stage};
+        renderRecommendationRun();
+      }
+    }
     if (job.status !== 'running' && job.status !== 'queued') {
       throw new Error(job.error || '任务未完成。请刷新页面查看结果。');
     }
@@ -850,28 +1103,44 @@ async function waitForJob(id) {
   }
 }
 
-async function run(action, query) {
-  if (state.busy || state.saving || state.updatingFeedback || snapshotRequest || !state.connected || !lastRead) return;
-  if (action === 'recommend' && (!state.settingsLoaded || state.settingsDirty || missingApiKey())) return;
+async function run(action, query, resume = false) {
+  if (state.busy || recommendationRunning() || state.saving || state.updatingFeedback || snapshotRequest || !state.connected || !lastRead) return;
+  const recommending = action === 'recommend';
+  if (recommending && (!state.settingsLoaded || state.settingsDirty || interestDraft.size || missingApiKey())) return;
+  const previous = state.recommendationRun;
+  const token = resume && resumeToken();
+  if (resume && (!recommending || !token)) return;
   state.busy = true;
+  if (recommending) state.recommendationRun = {status:'queued',stage:resume ? previous.resume_stage : 'prepare'};
   updateControls();
   notice({
-    recommend: '正在根据近期工作推荐工具项目…',
+    recommend: '',
     context: '正在读取近期 Skill 使用记录…',
     inventory: '正在扫描本地工具…',
     discover: '正在搜索 GitHub…',
     updates: '正在检查工具更新…',
   }[action]);
   try {
-    let response = await call('radar_run', {action, ...(query ? {query} : {})});
+    let response = await call('radar_run', {action, ...(query ? {query} : {}), ...(token ? {resume_id:token} : {})});
     const queuedAction = response.action || action;
-    if (response.job_id) response = await waitForJob(response.job_id);
+    if (response.job_id) response = await waitForJob(response.job_id, queuedAction);
     const completed = response.action || queuedAction;
+    if (recommending) {
+      if (response.status === 'failed' || response.status === 'partial') {
+        if (response.unstarted && response.error) notice(response.error, true);
+        state.recommendationRun = response;
+        return;
+      }
+      state.recommendationRun = null;
+    }
     const report = response.result || response;
     state.reports = {...state.reports, [completed]: report};
     render();
-    notice(completed === action ? '本次检查已完成。结果保存在本机。' : '之前的任务已完成，请重新发起本次检查。');
+    if (completed !== action) notice('之前的任务已完成，请重新发起本次检查。');
+    else if (!recommending) notice('本次检查已完成。结果保存在本机。');
   } catch (error) {
+    // A transport failure does not prove that a recommendation has stopped.
+    if (recommending) state.recommendationRun = previous;
     notice(error.message || '检查未完成，请刷新页面查看结果。', true);
   } finally {
     state.busy = false;
@@ -887,6 +1156,7 @@ for (const button of document.querySelectorAll('[data-tab]')) {
 for (const button of document.querySelectorAll('[data-run]')) {
   button.onclick = () => run(button.dataset.run);
 }
+$('#resume-recommend').onclick = () => run('recommend', undefined, true);
 for (const button of document.querySelectorAll('[data-model-refresh]')) button.onclick = () => loadModels(true);
 $('#history-filter').onchange = () => loadHistory(0);
 $('#history-prev').onclick = () => loadHistory(Math.max(0,historyView.offset-historyPageSize));
@@ -895,12 +1165,14 @@ $('#update-filter').onchange = renderUpdates;
 function renderSaveStatus() {
   const label = $('#settings-status');
   label.textContent = !state.settingsLoaded ? '尚未读取设置'
-    : state.saving ? '正在保存…'
+    : state.saving || interestSaving ? '正在保存…'
+    : interestFailed ? '长期关注方向未保存'
     : saveFailed ? '设置未保存，请重试'
-    : validationMessage || (state.settingsDirty ? '等待自动保存…' : editRevision ? '已自动保存' : '更改自动保存');
-  label.classList.toggle('error', Boolean(validationMessage || saveFailed));
+    : validationMessage || (state.settingsDirty ? '等待自动保存…' : editRevision || interestRevision ? '已自动保存' : '更改自动保存');
+  label.classList.toggle('error', Boolean(validationMessage || saveFailed || interestFailed));
   $('#retry-settings').hidden = !saveFailed;
-  displayMessage('#unsaved-settings', saveFailed ? '部分设置未保存，请到「设置」重试。'
+  displayMessage('#unsaved-settings', interestFailed ? '长期关注方向未保存，请到「设置」中展开重试。'
+    : saveFailed ? '部分设置未保存，请到「设置」重试。'
     : validationMessage ? '请检查「设置」中的输入。' + validationMessage : '');
 }
 
@@ -991,6 +1263,7 @@ async function saveSettings(withKey = false) {
       notice(key ? 'API Key 已保存。' : '已移除本机保存的 API Key。');
     }
     acceptKeyStatus(response);
+    acceptRecommendationRun(response, true);
     const previousMinimum = state.settings.min_stars;
     state.settings = normalizeSettings(response.settings);
     if (previousMinimum !== state.settings.min_stars) renderCandidates();
@@ -1035,6 +1308,12 @@ for (const input of document.querySelectorAll('#settings-form select, #settings-
       catalogRequest++;
       catalogBusy = false;
       modelStatus();
+    }
+    // Returning to manual entry must not silently save a previous hidden draft.
+    if (input.id === 'api-choice' && input.value) $('#api-model').value = '';
+    if (input.id === 'codex-model' && input.value) $('#custom-model').value = '';
+    if (['model-provider','codex-model','custom-model','api-choice','api-model'].includes(input.id)) {
+      fillEfforts();
     }
     updateModelFields();
     renderSaveStatus();

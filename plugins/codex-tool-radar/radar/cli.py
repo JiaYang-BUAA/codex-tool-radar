@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .github import GitHub, search, valid_repo
 from .history import recent_work
-from . import rec_history
+from . import rec_history, retry
 from .inventory import scan
 from .model_config import ModelError
 from .scheduler import load_settings, process_lock, tick
@@ -36,7 +36,9 @@ def main(argv=None):
     context.add_argument('--days', type=int, help='Defaults to the configured recommendation window')
     context.add_argument('--limit', type=int, default=30)
     subs.add_parser('inventory', help='Inventory local skills, MCP configurations and cached plugins')
-    subs.add_parser('recommend', help='Recommend GitHub tools from recent local work')
+    rec = subs.add_parser('recommend', help='Recommend GitHub tools from recent local work')
+    rec.add_argument('--run-id', help=argparse.SUPPRESS)
+    rec.add_argument('--resume-id', help=argparse.SUPPRESS)
     subs.add_parser('schedule-tick', help='Run due persistent schedule checks (internal task entrypoint)')
     discover = subs.add_parser('discover', help='Search GitHub using explicitly supplied generic keywords')
     discover.add_argument('--query', action='append', required=True)
@@ -68,15 +70,28 @@ def main(argv=None):
             with process_lock(args.home / 'tool-radar' / 'recommend.lock'):
                 settings = load_settings(args.home)
                 count = settings['recommendation_count']
-                if settings['use_codex_model']:
+                if args.resume_id is not None and (not args.run_id or not retry.valid_id(args.resume_id)):
+                    raise ModelError('resume_invalid')
+                attempt = retry.Attempt(state_dir, settings, args.run_id, args.resume_id) if args.run_id else None
+                if attempt and attempt.previous and attempt.previous['stage'] == 'saving':
+                    result = attempt.previous['result']
+                elif settings['use_codex_model']:
                     from .model_recommend import recommend_with_codex
-                    result = recommend_with_codex(args.home, limit=count, settings=settings, state_dir=state_dir)
+                    result = recommend_with_codex(args.home, limit=count, settings=settings, state_dir=state_dir,
+                                                  **({'attempt':attempt} if attempt else {}))
                     if not isinstance(result, dict) or result.get('recommendation_mode') != settings['model_provider']:
                         raise RuntimeError('Model recommendation did not return a verified model result')
                 else:
                     from .recommend import recommend
+                    if attempt:
+                        attempt.stage('search')
                     result = recommend(args.home, limit=count, min_stars=settings['min_stars'],
                                        state_dir=state_dir, **rec_history.windows(settings))
+                if attempt:
+                    result['round_id'] = attempt.round_id
+                    if not result.get('partial_error'):
+                        attempt.stage('saving')
+                        attempt.save('saving', None, result=result)
                 result.update(rec_history.windows(settings))
                 result['generated_at'] = datetime.now(timezone.utc).isoformat()
                 with process_lock(state_dir/'record.lock'):

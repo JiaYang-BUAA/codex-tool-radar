@@ -5,10 +5,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from .github import GitHub, GitHubError, metadata, recommendation_repos
+from .github import GitHub, GitHubError, metadata
 from .model_config import validate_min_stars
 from .history import recent_work, weighted_titles
-from . import rec_history
+from . import rec_history, interests
+from .discovery import Discovery, channels
 from .inventory import scan
 
 # Only these public, generic terms leave the computer. Raw titles never do.
@@ -96,66 +97,82 @@ def recommend(home: Path, limit: int = 8, *, min_stars=0, work_days=7, repeat_da
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 30:
         raise ValueError('limit must be an integer from 1 to 30')
     network_budget = min(240, 120 + limit * 4)
-    pool_limit = max(20, limit * 3)
+    pool_limit = min(60, max(32, limit * 2))
     home = Path(home)
     periods = rec_history.windows({'work_days':work_days, 'repeat_days':repeat_days})
     shown = rec_history.history(state_dir or home/'tool-radar')
     blocked = rec_history.excluded(shown, repeat_days)
-    context = recent_work(home, days=work_days, limit=300)
+    context = recent_work(home, days=work_days, limit=None)
     inventory = scan(home)
     items = inventory.get('items', [])
     titles = list(weighted_titles(context))
     ranked = sorted([(sum(weight * len(re.findall(pattern, title, re.I)) for title, weight in titles),
                       query, reason) for pattern, query, reason in TOPICS], reverse=True)
-    topics = [(query, reason) for count, query, reason in ranked if count][:min(8, max(3, (limit+3)//4))]
+    topics = [(query, reason) for count, query, reason in ranked if count][:3]
     queries = []
     for query, reason in topics:
         index = next(i for i, row in enumerate(TOPICS) if row[1] == query)
         queries.extend([(PROJECT_QUERIES[index], reason, index, False), (query, reason, index, True)])
-    result = {**periods, 'recommendation_mode':'rules', 'candidates': [], 'errors': [], 'requested_limit': limit, 'min_stars': min_stars, 'generated_at': datetime.now(timezone.utc).isoformat(),
-              'generic_queries': [q[0] for q in queries], 'note': '根据近期工作检索普通开源项目及 Skills；普通项目核实 README，技能核实 SKILL.md。候选尚未安装或实测，Stars 属于仓库。'}
-    if not topics:
-        result['errors'].append({'error': '近期标题未识别出可靠主题；请提供一个工作领域后再检索。'})
+    state = state_dir or home/'tool-radar'
+    profile = interests.analyze_interests(home,state,context,items,shown)
+    primary = [(q,reason) for q,reason,*_ in queries]
+    primary.extend(profile['recent_queries'][:3])
+    tasks = channels(primary,profile)
+    stats = dict(titles_analyzed=len(titles),pool_size=0,queries_attempted=0,
+                 queries_succeeded=0,rounds=0,verified=0,evaluated=0)
+    result = {**periods, 'recommendation_mode':'rules', 'candidates': [], 'errors': [],
+              'requested_limit':limit,'min_stars':min_stars,'generated_at':datetime.now(timezone.utc).isoformat(),
+              'generic_queries':[], 'search_stats':stats,
+              'note':'本地规则根据通用主题核对公开 README 或 SKILL.md，候选尚未安装或实测。'}
+    if not tasks:
+        result['errors'].append({'error':'未识别出可靠主题，请在设置中选择长期关注方向。'})
         return result
     installed_names = {str(i.get('name', '')).lower() for i in items if i.get('kind') == 'skill'}
     installed_paths = {(str((i.get('source') or {}).get('repo', '')).lower(), str((i.get('source') or {}).get('subpath', '')).strip('/')) for i in items if i.get('kind') == 'skill'}
     installed_project_repos = {str((i.get('source') or {}).get('repo', '')).lower() for i in items if i.get('kind') != 'skill'}
     github = GitHub()
     started = time.monotonic()
-    seen = set()
-    inspected = 0
-    for query, reason, topic_index, skill_search in queries:
+    discovery = Discovery(state, result, blocked, installed_project_repos)
+    queue = discovery.search(github,tasks,started+network_budget)
+    by_query = {q:(index,skills) for q,_,index,skills in queries}
+    active = {t['id'] for t in profile['topics']}
+    for item in queue[:pool_limit]:
         if time.monotonic() - started > network_budget:
-            result['errors'].append({'error': '推荐检索达到时间预算，返回已核实候选。'})
+            result['errors'].append({'code':'network_budget','error':'推荐检索达到时间预算，返回已核实候选。'})
             break
+        repo = item['repo']
+        name = repo['full_name']
+        branch = repo.get('default_branch') or 'HEAD'
+        before = len(result['candidates'])
         try:
-            found = list(recommendation_repos(github, query, limit, min_stars, blocked))
-        except GitHubError as exc:
-            result['errors'].append({'query': query, 'error': str(exc)})
-            continue
-        for repo in found:
-            name = repo.get('full_name', '')
-            if (name, skill_search) in seen or repo.get('archived') or inspected >= pool_limit or time.monotonic() - started > network_budget:
-                continue
-            seen.add((name, skill_search))
-            inspected += 1
-            branch = repo.get('default_branch') or 'HEAD'
-            try:
-                tree = github.get(f'/repos/{name}/git/trees/{quote(branch, safe="")}?recursive=1')
-                paths = [e['path'] for e in tree.get('tree', []) if e.get('type') == 'blob' and (e.get('path') == 'SKILL.md' or e.get('path', '').endswith('/SKILL.md'))]
-                if tree.get('truncated'):
-                    result['errors'].append({'repo': name, 'error': '仓库文件树被截断，候选覆盖不完整。'})
-                if not skill_search and name.lower() not in installed_project_repos:
+            tree = github.get(f'/repos/{name}/git/trees/{quote(branch, safe="")}?recursive=1')
+            paths = [e['path'] for e in tree.get('tree', []) if e.get('type') == 'blob' and (e.get('path') == 'SKILL.md' or e.get('path', '').endswith('/SKILL.md'))]
+            if tree.get('truncated'):
+                result['errors'].append({'repo': name, 'error': '仓库文件树被截断，候选覆盖不完整。'})
+            # Collections can match both the project and Skill queries. Fetch the tree only once.
+            checked_project = False
+            for query in item['queries']:
+                topic_index, skill_search = by_query.get(query,(None,False))
+                reason = item['pain']
+                if not skill_search and not checked_project:
                     readme_paths = [e['path'] for e in tree.get('tree', []) if e.get('type') == 'blob' and e.get('path', '').lower() in ('readme.md', 'readme.rst', 'readme', 'readme.zh-cn.md')]
                     if readme_paths:
                         readme = github.raw(name, branch, readme_paths[0]).decode('utf-8-sig')[:20000]
-                        score, matches = _project_match(repo, readme, topic_index)
+                        if topic_index is not None:
+                            score, matches = _project_match(repo, readme, topic_index)
+                            use = USES[topic_index]
+                        else:
+                            text = name+' '+str(repo.get('description') or '')+' '+_readme_description(readme)
+                            matches = [k for k in interests._match(text) if k in active]
+                            score = len(matches) if len(readme.strip()) >= 80 else 0
+                            use = '改进' + '、'.join(interests.TOPICS[k].label for k in matches[:2]) + '流程'
+                        checked_project = bool(score)
                         if score:
                             description = repo.get('description') or _readme_description(readme)
                             project = metadata(repo)
                             project.update({'project_name': name.split('/')[-1], 'project_url': repo.get('html_url') or 'https://github.com/'+name,
-                                'project_description': description, 'category': 'project', 'use_case': USES[topic_index],
-                                'reason': reason+'；可评估用于'+USES[topic_index]+'。项目简介：'+description[:280],
+                                'project_description': description, 'category': 'project', 'use_case': use,
+                                'reason': reason+'；可评估用于'+use+'。项目简介：'+description[:280],
                                 'relevance_score': score, 'matched_queries': [query], 'previously_shown': name.lower() in shown,
                                 'already_installed_source': False, 'collection_repository': False,
                                 'verification': 'readme_verified_not_tested', 'source_url': f'https://github.com/{name}/blob/{quote(branch, safe="")}/{readme_paths[0]}'})
@@ -194,10 +211,20 @@ def recommend(home: Path, limit: int = 8, *, min_stars=0, work_days=7, repeat_da
                     repo_candidates.append(candidate)
                 repo_candidates.sort(key=lambda c: -c['relevance_score'])
                 result['candidates'].extend(repo_candidates[:max(1, min(4, (limit+3)//4))])
-            except (GitHubError, ValueError, UnicodeError, KeyError) as exc:
-                result['errors'].append({'repo': name, 'error': '候选源码核实失败：'+type(exc).__name__})
-    # Break ties by the recent work signal before considering popularity.
-    priority = {query: rank for rank, (query, *_) in enumerate(queries)}
+        except (GitHubError, ValueError, UnicodeError, KeyError) as exc:
+            discovery.mark(name,'unverified','无法完整核实仓库文件。')
+            result['errors'].append({'repo':name,'code':'readme_unavailable','error':'候选源码核实失败：'+type(exc).__name__})
+            if len(result['candidates']) == before:
+                continue
+        if len(result['candidates']) == before:
+            discovery.mark(name,'filtered','缺少可核实的用途匹配，或对应 Skill 已安装。')
+        else:
+            stats['verified'] += 1
+            stats['evaluated'] += 1
+            discovery.mark(name,'not_selected','其他项目的匹配度或功能互补性更高。')
+            for row in result['candidates'][before:]:
+                row.update(discovery_channels=item['channels'],**item['trend'])
+    priority = {query:rank for rank,(query,*_) in enumerate(tasks)}
     result['candidates'].sort(key=lambda x: (-x['relevance_score'], priority[x['matched_queries'][0]],
                                              -(x.get('stargazers_count') or 0)))
     # Keep coverage across work topics/types before filling by score; never invent diversity.
@@ -213,5 +240,6 @@ def recommend(home: Path, limit: int = 8, *, min_stars=0, work_days=7, repeat_da
         else:
             remaining.append(candidate)
     result['candidates'] = (diverse + remaining)[:limit]
+    discovery.finish()
     result['elapsed_seconds'] = round(time.monotonic()-started, 2)
     return result

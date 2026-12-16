@@ -8,8 +8,29 @@ from .state import read_json, atomic_json
 DEFAULT_MODEL = 'gpt-6.2-sol'
 MODEL_DEFAULTS = {'model_provider': 'codex', 'codex_model': DEFAULT_MODEL,
                   'api_model': DEFAULT_MODEL, 'reasoning_effort': 'high'}
-EFFORTS = ('low', 'medium', 'high', 'xhigh')
+STANDARD = ('low', 'medium', 'high', 'xhigh')
+EXTENDED = (*STANDARD, 'max')
+FIXED = ('none', 'minimal', *EXTENDED)
+EFFORTS = ('default', *FIXED)
 PROVIDERS = ('codex', 'openai')
+
+# /v1/models lists IDs, not Responses API reasoning capabilities. Keep this
+# table independent of Codex CLI's cache. "default" omits the parameter.
+# https://developers.openai.com/api/docs/guides/reasoning
+API_EFFORTS = {
+    **dict.fromkeys(('gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol',
+                     'gpt-6-astra'), EXTENDED),
+    **dict.fromkeys(('gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6', 'gpt-5.6-sol',
+                     'gpt-5.6-terra', 'gpt-5.6-luna'), ('none', *EXTENDED)),
+    **dict.fromkeys(('gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-5.2'),
+                    ('none', *STANDARD)),
+    **dict.fromkeys(('gpt-5.5-pro', 'gpt-5.4-pro', 'gpt-5.2-pro'), ('medium', 'high', 'xhigh')),
+    'gpt-5.3-codex': STANDARD,
+    'gpt-5.1': ('none', 'low', 'medium', 'high'),
+    'gpt-5': ('minimal', 'low', 'medium', 'high'),
+    **dict.fromkeys(('gpt-4.1', 'gpt-4.1-mini', 'gpt-4.1-nano', 'gpt-4o', 'gpt-4o-mini'),
+                    ('default',)),
+}
 
 
 def validate_min_stars(value):
@@ -23,28 +44,48 @@ def valid_id(value):
             and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,99}', value)))
 
 
-def model_options(values):
+def model_options(values, home, *, strict=True, catalog=None):
     options = {k: values.get(k, v) for k, v in MODEL_DEFAULTS.items()}
     if (options['model_provider'] not in PROVIDERS or options['reasoning_effort'] not in EFFORTS
             or not valid_id(options['codex_model']) or not valid_id(options['api_model'])):
         raise ValueError('Invalid model preferences')
+    if options['model_provider'] == 'openai':
+        model = re.sub(r'-[0-9]{4}-[0-9]{2}-[0-9]{2}$', '', options['api_model'])
+        levels = API_EFFORTS.get(model, STANDARD)
+    else:
+        if catalog is None:
+            catalog = codex_catalog(home)
+        levels = catalog.get(options['codex_model'], STANDARD)
+    effort = options['reasoning_effort']
+    if effort not in levels:
+        if strict:
+            raise ValueError('Unsupported reasoning effort for this model')
+        # Old settings or a changed catalog must not make the dashboard unreadable.
+        target = 'high' if effort == 'default' else effort
+        options['reasoning_effort'] = next((v for v in reversed(levels)
+                                             if EFFORTS.index(v) <= EFFORTS.index(target)), levels[0])
     return options
 
 
-def visible_models(home):
+def codex_catalog(home):
     try:
         rows = read_json(Path(home)/'models_cache.json', {}, max_bytes=4_000_000).get('models')
     except (OSError, ValueError):
         rows = None
-    ids = [DEFAULT_MODEL]
+    catalog = {DEFAULT_MODEL: STANDARD}
     if isinstance(rows, list):
         for row in rows:
             if (isinstance(row, dict) and row.get('visibility') == 'list'
-                    and valid_id(row.get('slug')) and row['slug'] not in ids):
-                ids.append(row['slug'])
-                if len(ids) >= 100:
+                    and valid_id(row.get('slug'))):
+                # The isolated CLI job disables delegation and persistent execution.
+                raw = row.get('supported_reasoning_levels')
+                raw = raw if isinstance(raw, list) else []
+                declared = {item['effort'] for item in raw if isinstance(item, dict)
+                            and isinstance(item.get('effort'), str)}
+                catalog[row['slug']] = tuple(v for v in FIXED if v in declared) or STANDARD
+                if len(catalog) >= 100:
                     break
-    return ids
+    return catalog
 
 
 def api_models(home, refresh=False):
@@ -143,15 +184,34 @@ def api_key(home=None):
 
 # Only known error codes cross the subprocess boundary. Never relay provider bodies or CLI output.
 MESSAGES = {
-    'github_search': 'GitHub 检索失败，未取得搜索结果。请检查网络或 GitHub 请求额度后重试。已保留上次结果。',
-    'github_readme': '找到了候选仓库，但没有取得可核实的说明。请稍后重试。已保留上次结果。',
+    'github_search': '未取得 GitHub 搜索结果，请检查网络或 GitHub 请求额度后重试。',
+    'github_readme': '找到了候选仓库，但没有取得可核实的说明。请稍后重试。',
     'invalid_plan': '模型未返回安全有效的检索词，本次未查询 GitHub。请重新生成。',
+    'invalid_selection': '模型筛选结果格式有误或引用了未核实项目，已停止采用该结果。',
+    'resume_invalid': '上次进度已失效或设置已变化，请重新生成推荐。',
+    'run_timeout': '本次推荐超过 15 分钟，已停止等待。',
+    'codex_timeout': 'Codex 分析超过 240 秒，请稍后重试。',
     'missing_key': '请在设置中选择 OpenAI API，填写 API Key 并保存。',
     'saved_key': '无法读取已保存的密钥，请在设置中重新填写 API Key。',
     'invalid_key': 'OpenAI API 身份验证失败，请检查密钥。',
-    'api_model': 'OpenAI API 不接受当前请求，请检查模型权限、推理强度及结构化输出支持。',
-    'api_limit': 'OpenAI API 额度不足或请求受限，请检查 API 账单和速率限制。',
-    'api_failed': 'OpenAI API 未返回有效结果，请检查网络或稍后重试。',
+    'api_permission': 'OpenAI API 拒绝访问，请检查项目权限和服务可用区域。',
+    'api_model': 'OpenAI API 不接受当前模型或参数，请检查模型 ID、推理强度及结构化输出支持。',
+    'api_input_limit': '请求内容超出模型限制，请缩短工作分析范围或选择更大上下文的模型。',
+    'api_limit': 'OpenAI API 限制了请求（429），请检查账户额度和请求频率。',
+    'api_rate_limit': 'OpenAI API 请求过于频繁，请稍后重试。',
+    'api_quota': 'OpenAI API 额度不足或已达使用上限，请检查余额及组织、项目和密钥的限额。',
+    'api_dns': '无法解析 OpenAI API 域名，请检查网络和 DNS 设置。',
+    'api_tls': '与 OpenAI API 的安全连接失败，请检查系统时间、证书和代理设置。',
+    'api_network': '无法连接 OpenAI API 或连接已中断，请检查网络后重试。',
+    'api_timeout': '等待 OpenAI API 响应超时，请稍后重试或降低推理强度。',
+    'api_server': 'OpenAI API 服务暂时异常，请稍后重试。',
+    'api_redirect': 'OpenAI API 请求遇到重定向，已停止请求，请检查网络或代理。',
+    'api_refusal': '模型拒绝回答或内容被过滤，请调整工作分析范围。',
+    'api_incomplete': 'OpenAI API 未完成本次生成，请稍后重试。',
+    'api_output_limit': '模型达到输出上限，请尝试减少推荐数量或降低推理强度。',
+    'api_too_large': 'OpenAI API 响应超过 4 MB 的本地读取上限，请尝试减少推荐数量。',
+    'api_format': 'OpenAI API 返回的数据格式异常，无法读取完整的结构化结果。',
+    'api_failed': 'OpenAI API 请求失败，未提供可识别的错误原因。',
     'codex_failed': 'Codex 分析失败，请检查 CLI 登录状态、模型权限及推理强度。',
 }
 

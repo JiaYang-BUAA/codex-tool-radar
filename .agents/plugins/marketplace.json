@@ -1,0 +1,20 @@
+{
+  "name": "jiayang-tool-radar",
+  "interface": {
+    "displayName": "Codex Tool Radar"
+  },
+  "plugins": [
+    {
+      "name": "codex-tool-radar",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex-tool-radar"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -24,6 +24,15 @@ try {
   if (!resource.contents[0].text.includes('工具雷达')) throw Error('Missing UI');
   const initial = (await client.callTool({name:'radar_snapshot',arguments:{}})).structuredContent;
   if (initial.settings.work_days !== 7 || initial.settings.repeat_days !== 0) throw Error('Invalid defaults');
+  const astra = 'gpt-6.3-astra';
+  if (initial.effort_options.openai[astra].join() !== 'low,medium,high,xhigh,max') throw Error('Astra effort list');
+  if (!listed.tools.find(t=>t.name==='radar_settings').inputSchema.properties.reasoning_effort.enum.includes('max')) throw Error('Missing max in schema');
+  for (const v of ['0.9.0','0.9.1']) {
+    const previous = await client.readResource({uri:'ui://tool-radar/'+v+'/app.html'});
+    if (previous.contents[0].text !== resource.contents[0].text) throw Error('Old panel resource mismatch');
+  }
+  if (initial.recommendation_run !== null || !resource.contents[0].text.includes('resume-recommend'))
+    throw Error('Bad initial resume state');
   const history = (await client.callTool({name:'radar_history',arguments:{filter:'all',limit:30,offset:0}})).structuredContent;
   if (history.total !== 0) throw Error('New home contains history');
   if (process.platform === 'win32') {
@@ -32,9 +41,10 @@ try {
     const publicKey = await crypto.subtle.importKey('jwk',jwk,{name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt']);
     const test = 'sk-test-'+crypto.randomUUID();
     const encrypted = await crypto.subtle.encrypt({name:'RSA-OAEP'},publicKey,new TextEncoder().encode(test));
-    const settings = {recommend_hours:0,updates_hours:0,model_provider:'openai',use_codex_model:true};
+    const settings = {recommend_hours:0,updates_hours:0,model_provider:'openai',use_codex_model:true,api_model:astra,reasoning_effort:'max'};
     const saved = await send('radar_settings',{...settings, api_key_encrypted:Buffer.from(encrypted).toString('base64')});
     const status = await send('radar_snapshot');
+    if (status.settings.reasoning_effort !== 'max' || saved.settings.reasoning_effort !== 'max') throw Error('Astra max not saved');
     if (status.api_key_source !== 'saved' || JSON.stringify([saved,status]).includes(test)) throw Error('Key storage failed');
     const removed = await send('radar_settings',{...settings,remove_api_key:true});
     if (removed.api_key_source === 'saved') throw Error('Key removal failed');

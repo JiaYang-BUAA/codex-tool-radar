@@ -89,8 +89,10 @@ def _merge(records, report):
         if last and last >= stamp:
             continue
         stars = row.get('stargazers_count')
+        same_round = bool(report.get('round_id')) and old.get('round_id') == report['round_id']
         records[repo] = {**old, 'feedback':old.get('feedback', 'shown'), 'at':stamp.isoformat(),
-                         'times_recommended':old.get('times_recommended', 0) + 1,
+                         'round_id':report.get('round_id'),
+                         'times_recommended':old.get('times_recommended', 0) + (0 if same_round else 1),
                          'full_name':name, 'project_name':str(row.get('project_name') or name.split('/')[1])[:150],
                          'project_description':str(row.get('project_description') or row.get('description') or '')[:500],
                          'stargazers_count':stars if type(stars) is int and stars >= 0 else None}
@@ -128,8 +130,15 @@ def record_report(state, report):
     # Caller holds record.lock; re-read feedback that changed during a long search.
     records = history(state)
     blocked = excluded(records, report.get('repeat_days', 0))
+    if report.get('round_id'):
+        # Continuing a partial round must not hide or double-count its first picks.
+        blocked.difference_update(k for k,v in records.items() if v.get('round_id') == report['round_id']
+                                  and v.get('feedback') != 'rejected')
     if 'candidates' in report:
         report['candidates'] = [c for c in report['candidates'] if _repo(c.get('full_name')) not in blocked]
+    for entry in report.get('discovery_log',[]):
+        if entry.get('stage') == 'selected' and _repo(entry.get('repo')) in blocked:
+            entry.update(stage='filtered',reason='生成期间已隐藏或进入重复推荐间隔。')
     _merge(records, report)
     if records:
         atomic_json(state/'recommendations.json', records)
@@ -147,13 +156,17 @@ def feedback(state, name, value, *, existing_only=False):
         record['times_recommended'] = record.get('times_recommended', 0) + 1
     if value == 'rejected' and record.get('feedback') == 'accepted':
         record['was_accepted'] = True
-    if existing_only and value == 'shown':
+    if existing_only and value in ('accepted','clear_accepted') and record.get('feedback') == 'rejected':
+        raise ValueError('Restore a dismissed repository before rating it')
+    if existing_only and value == 'clear_accepted':
+        record['feedback'] = 'shown'
+    elif existing_only and value == 'shown':
         if record.get('feedback') == 'rejected':
             record['feedback'] = 'accepted' if record.pop('was_accepted', False) else 'shown'
     elif value != 'shown' or not record.get('feedback'):
         record['feedback'] = value
     atomic_json(state/'recommendations.json', records)
-    return {'dismissed_repos':dismissed(records)}
+    return {'dismissed_repos':dismissed(records), 'feedback':record.get('feedback')}
 
 
 def page(state, offset=0, limit=30, filter='all'):

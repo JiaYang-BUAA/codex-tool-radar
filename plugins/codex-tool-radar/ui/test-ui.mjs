@@ -26,8 +26,12 @@ const historyItems = [
   {full_name:'example/large',project_name:'Large Project',project_description:'大型项目资料管理。',at:null,stargazers_count:12345,feedback:'shown'}
 ];
 const modelInfo = {dismissed_repos:[],api_key_source:'none',codex_models:['gpt-6.2-sol','gpt-6.3-astra','gpt-6.3-astra','<invalid>'],api_key_configured:false};
+modelInfo.effort_options = {
+  openai:{'gpt-6.3-astra':['low','medium','high','xhigh','max'], 'gpt-5.1':['none','low','medium','high'], 'gpt-4.1':['default']},
+  codex:{'gpt-6.3-astra':['low','medium','high']},
+};
 let privateKey;
-class FakeApp{addEventListener(){}getHostContext(){return {theme:'light'}}async connect(){}async callServerTool(args){calls.push(args);let data;if(args.name==='radar_snapshot')data={reports,settings:savedSettings,version:'0.8.3',...modelInfo};else if(args.name==='radar_run')data={job_id:'job',status:'running',action:args.arguments.action};else if(args.name==='radar_job')data={status:'completed',action:'recommend',result:reports.recommend};else if(args.name==='radar_key_public'){
+class FakeApp{addEventListener(){}getHostContext(){return {theme:'light'}}async connect(){}async callServerTool(args){calls.push(args);let data;if(args.name==='radar_snapshot')data={reports,settings:savedSettings,version:'0.9.2',...modelInfo};else if(args.name==='radar_run')data={job_id:'job',status:'running',action:args.arguments.action};else if(args.name==='radar_job')data={status:'completed',action:'recommend',result:reports.recommend};else if(args.name==='radar_key_public'){
   const pair=await webcrypto.subtle.generateKey({name:'RSA-OAEP',modulusLength:3072,
     publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['encrypt','decrypt']);
   const {kty,n,e}=await webcrypto.subtle.exportKey('jwk',pair.publicKey);
@@ -35,6 +39,10 @@ class FakeApp{addEventListener(){}getHostContext(){return {theme:'light'}}async 
   data={jwk:{kty,n,e}};
 }else if(args.name==='radar_models'){
   data={models:args.arguments.provider==='openai'?['gpt-6.3-astra','api-only','api-only','sk-private','<invalid>']:['gpt-6.3-astra']};
+}else if(args.name==='radar_interests'){
+  const modes=args.arguments.modes;
+  modelInfo.interests=modelInfo.interests.map(item=>({...item,mode:modes[item.id] ?? item.mode}));
+  data={interests:modelInfo.interests};
 }else if(args.name==='radar_history'){
   const {offset,limit,filter}=args.arguments;
   const matching=historyItems.filter(item => filter==='all' || item.feedback==='rejected');
@@ -43,9 +51,9 @@ class FakeApp{addEventListener(){}getHostContext(){return {theme:'light'}}async 
   const {repo,dismissed}=args.arguments;
   const row=historyItems.find(item => item.full_name.toLowerCase()===repo.toLowerCase());
   assert.ok(row);
-  row.feedback=dismissed?'rejected':'shown';
+  row.feedback=dismissed?'rejected':args.arguments.useful?'accepted':'shown';
   modelInfo.dismissed_repos=historyItems.filter(item=>item.feedback==='rejected').map(item=>item.full_name.toLowerCase());
-  data={dismissed_repos:modelInfo.dismissed_repos};
+  data={dismissed_repos:modelInfo.dismissed_repos,feedback:row.feedback};
 }else if(args.name==='radar_settings'){
   const {api_key_encrypted,remove_api_key,...rest}=args.arguments;
   if(api_key_encrypted) Object.assign(modelInfo,{api_key_source:'saved',api_key_configured:true});
@@ -338,6 +346,10 @@ assert.deepEqual([...historyList.querySelectorAll('.history-count')].map(n=>n.te
 assert.equal(d.querySelector('#candidates .history-count'),null);
 assert.equal(historyRows()[2].querySelector('.candidate-title').href,'https://github.com/example/science');
 assert.doesNotMatch(historyRows()[3].textContent,/1970|时间未记录/);
+await historyRows()[1].querySelector('.useful').onclick();
+assert.equal(historyRows()[1].querySelector('.useful').getAttribute('aria-pressed'),'true');
+await historyRows()[1].querySelector('.useful').onclick();
+assert.equal(historyRows()[1].querySelector('.useful').getAttribute('aria-pressed'),'false');
 historyFilter.value='dismissed';
 await historyFilter.onchange();
 assert.equal(historyRows().length,1);
@@ -391,6 +403,9 @@ for (const [value, expected] of [[42,2],[43,1],[12345,1],[12346,0],[0,4]]) {
 }
 assert.equal(calls.filter(c=>c.name==='radar_run').length,previousRuns);
 change('#codex-model','gpt-6.3-astra');
+const strength = d.querySelector('#reasoning-effort');
+const levels = () => Array.from(strength.options,o=>o.value);
+assert.deepEqual(levels(),['low','medium','high']);
 change('#reasoning-effort','medium');
 change('#model-provider','openai');
 await settled();
@@ -501,7 +516,38 @@ const reloadModels = d.querySelector('#api-field [data-model-refresh]');
 assert.deepEqual([...apiPicker.options].map(o=>o.value),['api-model-test','gpt-6.3-astra','api-only','']);
 assert.equal(apiPicker.value,'api-model-test');
 assert.equal(d.querySelector('#api-model').hidden,true);
+change('#api-choice','gpt-6.3-astra');
+assert.deepEqual(levels(),['low','medium','high','xhigh','max']);
+change('#reasoning-effort','max');
+await settled();
+assert.equal(savedSettings.reasoning_effort,'max');
+await api.snapshot();
+await reloadModels.onclick();
+assert.equal(strength.value,'max');
+assert.match(d.querySelector('#next-recommend-mode').textContent,/极高（max）/);
+change('#model-provider','codex');
+await settled();
+assert.deepEqual(levels(),['low','medium','high']);
+assert.equal(savedSettings.reasoning_effort,'high');
+change('#model-provider','openai');
+await settled();
+change('#api-choice','');
+change('#api-model','gpt-5.1-2025-11-13');
+await settled();
+assert.deepEqual(levels(),['none','low','medium','high']);
+change('#reasoning-effort','none');
+await settled();
+change('#api-choice','gpt-6.3-astra');
+await settled();
+assert.equal(savedSettings.reasoning_effort,'low');
+change('#api-choice','');
+change('#api-model','gpt-4.1');
+await settled();
+assert.deepEqual(levels(),['default']);
+assert.equal(savedSettings.reasoning_effort,'default');
 change('#api-choice','api-only');
+assert.deepEqual(levels(),['low','medium','high','xhigh']);
+change('#reasoning-effort','medium');
 await settled();
 await reloadModels.onclick();
 assert.equal(apiPicker.value,'api-only');
@@ -513,6 +559,8 @@ assert.match(d.querySelector('#model-status').textContent,/保留/);
 assert.equal(apiPicker.value,'api-only');
 api.app.callServerTool=priorModelCall;
 change('#api-choice','');
+assert.equal(d.querySelector('#api-model').value,'');
+assert.equal(strength.value,'medium');
 change('#api-model','other-draft');
 await settled();
 await reloadModels.onclick();
@@ -747,7 +795,7 @@ Object.defineProperty(coldDom.window, 'parent', {value: {}});
 let coldReads = 0;
 class ColdHost extends FakeApp {
   async connect() {
-    this.ontoolresult({structuredContent: {version: '0.8.3'}});
+    this.ontoolresult({structuredContent: {version: '0.9.2'}});
   }
   async callServerTool() {
     coldReads++;
@@ -767,6 +815,197 @@ assert.equal(cold.state.settingsLoaded, true);
 assert.equal(coldDom.window.document.querySelector('#recommend').disabled, false);
 coldDom.window.close();
 
+// Reopening or refreshing a failed recommendation must never trigger another paid call.
+{
+  const retryDom = new JSDOM(html, {url: 'https://resume.invalid'});
+  const w = retryDom.window;
+  Object.defineProperty(w, 'parent', {value: {}});
+  Object.defineProperty(w.document, 'hidden', {value: false});
+  let delay;
+  w.setTimeout = (_,ms) => {delay=ms; return 1;};
+  const get = selector => w.document.querySelector(selector);
+  const report = {generated_at:'2026-11-19T04:00:00Z',candidates:projectReport.candidates};
+  const failed = {status:'failed',stage:'ranking',completed_at:'2026-11-20T05:00:00Z',error:'API 请求超时。<img src=x>',
+    can_resume:true,resume_stage:'ranking',resume_id:'a'.repeat(32)};
+  const snapshot = {reports:{recommend:report}, settings:{recommend_hours:0,updates_hours:0},
+    recommendation_run:failed};
+  const starts=[], phases=[], jobs=[];
+  class RetryHost extends FakeApp {
+    async callServerTool({name,arguments:args}) {
+      let data;
+      if (name==='radar_snapshot') data=snapshot;
+      else if (name==='radar_run') {
+        starts.push(args);
+        data={job_id:'jid',action:'recommend',status:'queued'};
+      } else if (name==='radar_job') {
+        phases.push(get('#recommend-stage').textContent);
+        data=jobs.shift();
+        assert.ok(data);
+      } else if (name==='radar_settings') {
+        snapshot.settings=args;
+        snapshot.recommendation_run={...failed,can_resume:false};
+        data={settings:args,recommendation_run:snapshot.recommendation_run};
+      } else assert.fail('Unexpected '+name);
+      return {structuredContent:data};
+    }
+  }
+  const retry=await harness(w,w.document,RetryHost,class{},()=>{},()=>{},resolve=>resolve(),()=>0);
+  const resume=get('#resume-recommend');
+  const generate=get('#recommend');
+  const stage=get('#recommend-stage');
+  const retained=get('#retained-result');
+  assert.match(stage.textContent,/AI 筛选失败.*11\/20/);
+  assert.match(get('#recommend-error').textContent,/超时/);
+  assert.equal(get('#recommend-error img'),null);
+  assert.match(retained.textContent,/上次成功结果.*2026\/11\/19/);
+  assert.equal(get('#project-total').textContent,'4');
+  assert.match(resume.textContent,/从 AI 筛选继续/);
+  assert.equal(resume.hidden,false);
+  assert.equal(resume.disabled,false);
+  assert.equal(generate.textContent,'重新生成');
+  await get('#refresh').onclick();
+  assert.equal(get('#notice').textContent,'页面已刷新。');
+  assert.match(stage.textContent,/筛选失败/);
+  snapshot.recommendation_run={status:'running',stage:'search'};
+  await retry.snapshot();
+  assert.match(stage.textContent,/GitHub 检索中/);
+  assert.equal(delay,4000);
+  assert.ok(generate.disabled && resume.hidden);
+  await generate.onclick();
+  snapshot.recommendation_run={status:'failed'};
+  snapshot.reports.recommend=null;
+  await retry.snapshot();
+  assert.ok(retained.hidden && resume.hidden && get('#candidates').hidden);
+  assert.match(get('#recommend-error').textContent,/未记录/);
+  await resume.onclick();
+  assert.equal(starts.length,0);
+  snapshot.reports.recommend=report;
+  snapshot.recommendation_run={...failed,resume_stage:'search'};
+  await retry.snapshot();
+  assert.match(resume.textContent,/从 GitHub 检索继续/);
+  const count=get('#recommendation-count');
+  count.value='0';
+  await count.onchange();
+  assert.ok(resume.disabled && generate.disabled);
+  await resume.onclick();
+  assert.equal(starts.length,0);
+  count.value='12';
+  await count.onchange();
+  assert.ok(resume.hidden && !generate.disabled);
+  snapshot.recommendation_run=failed;
+  await retry.snapshot();
+  jobs.push({status:'running',stage:'ranking'},{status:'running',stage:'extra_search'},
+    {status:'running',stage:'extra_ranking'},{status:'completed',result:report});
+  snapshot.recommendation_run={...failed,status:'partial',stage:'extra_ranking'};
+  const attempt=resume.onclick();
+  await resume.onclick();
+  await attempt;
+  assert.deepEqual(starts,[{action:'recommend',resume_id:failed.resume_id}]);
+  assert.match(phases.join(' '),/AI 筛选中.*GitHub 补搜中.*AI 补充筛选中/);
+  assert.match(retained.textContent,/已保留本轮已选项目/);
+  assert.ok(get('#notice').hidden);
+  assert.equal(resume.hidden,false);
+  jobs.push({status:'running',stage:'planning'}, {status:'running',stage:'search'}, failed);
+  snapshot.recommendation_run=failed;
+  await generate.onclick();
+  assert.match(phases.join(' '),/分析近期工作中.*GitHub 检索中/);
+  assert.deepEqual(starts[1],{action:'recommend'});
+  assert.equal(get('#project-total').textContent,'4');
+  snapshot.recommendation_run={...failed,resume_stage:'extra_search'};
+  await retry.snapshot();
+  assert.match(resume.textContent,/从 GitHub 补搜继续/);
+  snapshot.recommendation_run={...failed,resume_stage:'saving'};
+  await retry.snapshot();
+  assert.equal(resume.textContent,'仅重试保存');
+  assert.match(resume.title,/不再调用模型/);
+  jobs.push({status:'running',stage:'saving'},{status:'completed',result:report});
+  snapshot.recommendation_run={status:'completed'};
+  await resume.onclick();
+  assert.match(phases.at(-1),/保存推荐中/);
+  assert.ok(retained.hidden && resume.hidden && get('#recommend-run').hidden);
+  assert.equal(generate.textContent,'生成推荐');
+  assert.equal(starts.length,3);
+  w.close();
+}
+
+// Old snapshots omit both features. A newer snapshot can add them without reloading the app.
+assert.equal(d.querySelector('#interests').hidden,true);
+assert.equal(d.querySelector('#discovery').hidden,true);
+assert.equal(d.querySelector('.candidate-source'),null);
+modelInfo.interests=[{id:'cad',label:'参数化建模',mode:'auto'},{id:'render',label:'三维渲染',mode:'pin'}];
+const discoveryExample=reports.recommend;
+discoveryExample.candidates[0].discovery_channels=['long_term','tools'];
+discoveryExample.candidates[1].discovery_channels=['recent'];
+discoveryExample.candidates[2].discovery_channels=['trending'];
+discoveryExample.candidates[3].discovery_channels=['tools'];
+discoveryExample.discovery_log=[
+  {repo:'example/tool',channels:['long_term','tools'],stage:'selected',reason:'适合近期工作'},
+  {repo:'other/Mesh',channels:['recent'],stage:'filtered',reason:'已安装 <img src=x>'},
+  {repo:'example/skipped',channels:['trending'],stage:'not_selected',reason:'功能重复'}
+];
+discoveryExample.search_stats={titles_analyzed:122,pool_size:230};
+await api.snapshot();
+assert.equal(d.querySelector('#interests').hidden,false);
+assert.deepEqual([...d.querySelectorAll('#candidates .candidate-source')].map(n=>n.textContent),
+  ['长期关注','近期工作','热门新项目','工具增强']);
+assert.match(d.querySelector('.candidate-source').title,/长期关注.*工具增强/);
+const details=d.querySelector('#discovery');
+assert.equal(details.hidden,false);
+assert.match(d.querySelector('#discovery-stats').textContent,/122.*230/);
+assert.equal(d.querySelectorAll('.discovery-entry').length,0);
+details.open=true;
+details.ontoggle();
+assert.equal(d.querySelectorAll('.discovery-entry').length,3);
+const discoveryQuery=d.querySelector('#discovery-query');
+discoveryQuery.value=' meSH ';
+discoveryQuery.oninput();
+assert.equal(d.querySelectorAll('.discovery-entry').length,1);
+assert.match(d.querySelector('.discovery-entry').textContent,/other[/]Mesh.*已过滤.*近期工作.*已安装/);
+assert.equal(d.querySelector('.discovery-entry img'),null);
+discoveryQuery.value='nothing';
+discoveryQuery.oninput();
+assert.match(d.querySelector('#discovery-log').textContent,/没有匹配/);
+discoveryQuery.value='';
+details.open=false;
+const interestControls=d.querySelectorAll('#interest-list select');
+assert.deepEqual([...interestControls].map(item=>item.value),['auto','pin']);
+const interestWrites=()=>calls.filter(call=>call.name==='radar_interests');
+const interestHandler=api.app.callServerTool.bind(api.app);
+let releaseInterest;
+api.app.callServerTool=async args=>{
+  if(args.name==='radar_interests' && !releaseInterest)await new Promise(resolve=>{releaseInterest=resolve});
+  return interestHandler(args);
+};
+const runsAtStart=calls.filter(c=>c.name==='radar_run').length;
+change('[data-interest="cad"]','pin');
+change('[data-interest="cad"]','auto');
+change('[data-interest="cad"]','off');
+change('[data-interest="render"]','auto');
+assert.equal(d.querySelector('#recommend').disabled,true);
+await api.snapshot();
+assert.equal(interestControls[0].value,'off');
+releaseInterest();
+await settled();
+assert.deepEqual(interestWrites().map(call=>call.arguments),[{modes:{cad:'pin'}},{modes:{cad:'off',render:'auto'}}]);
+assert.equal(interestControls[0],d.querySelector('[data-interest="cad"]'));
+assert.equal(d.querySelector('#recommend').disabled,false);
+api.app.callServerTool=async args=>{
+  if(args.name==='radar_interests')throw new Error('private-err');
+  return interestHandler(args);
+};
+change('[data-interest="render"]','pin');
+await settled();
+await api.snapshot();
+assert.equal(interestControls[1].value,'pin');
+assert.equal(d.querySelector('#retry-interests').hidden,false);
+assert.match(d.querySelector('#interest-status').textContent,/未保存/);
+assert.doesNotMatch(d.body.textContent,/private-err/);
+api.app.callServerTool=interestHandler;
+await d.querySelector('#retry-interests').onclick();
+assert.deepEqual(interestWrites().at(-1).arguments,{modes:{render:'pin'}});
+assert.equal(d.querySelector('#retry-interests').hidden,true);
+assert.equal(d.querySelector('#recommend').disabled,false);
+assert.equal(calls.filter(c=>c.name==='radar_run').length,runsAtStart);
 assert.match(d.querySelector('.settings-note').textContent,/关闭 Codex 也会继续检查/);
 savedSettings={recommend_hours:0,updates_hours:0};
 delete reports.recommend.recommendation_mode;
@@ -799,5 +1038,5 @@ await api.snapshot();
 for (const option of d.querySelectorAll('option')) option.toggleAttribute('selected', option.selected);
 assert.equal(keyField.value,'');
 await writeFile('shots/api-fixture.html',dom.serialize(),'utf8');
-console.log('PASS: nine update tooltips, install prompt and clipboard fallback, autosave and retry, history/dismissals and recovery, repeat interval, work range, inline save button, encrypted key round trip, no-key fallback, key removal and replacement, startup, host retry, visibility, request coalescing, settings lock, warnings, recommendation count legacy default 8, 1–30 integer validation, persisted reload and both bounds; Codex/API model selection, key status, custom model validation, reasoning strength, actual report mode, quota copy, project cards, usage and updates.');
+console.log('PASS: source labels, discovery details and search, interest autosave and retry, nine update tooltips, install prompt and clipboard fallback, autosave and retry, history/dismissals and recovery, repeat interval, work range, inline save button, encrypted key round trip, no-key fallback, key removal and replacement, startup, host retry, visibility, request coalescing, settings lock, warnings, recommendation count legacy default 8, 1–30 integer validation, persisted reload and both bounds; Codex/API model selection, key status, custom model validation, reasoning strength, actual report mode, quota copy, project cards, usage and updates.');
 dom.window.close();

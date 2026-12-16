@@ -69,7 +69,7 @@ class GitHub:
         return base64.b64decode(data['content'])
 
 
-def recommendation_repos(github, query, limit, min_stars, excluded=(), *, best_match=False, warnings=None):
+def recommendation_repos(github, query, limit, min_stars, excluded=(), *, best_match=False, warnings=None, sort_stars=False):
     term = query + ' archived:false'
     if min_stars:
         term += f' stars:>={min_stars}'
@@ -79,7 +79,7 @@ def recommendation_repos(github, query, limit, min_stars, excluded=(), *, best_m
     if best_match:
         # Keep GitHub's relevance order for AI discovery. Never send private README text to a model.
         params['q'] += ' is:public'
-    else:
+    if sort_stars or not best_match:
         params['sort'] = 'stars'
     found = github.get('/search/repositories?' + urlencode(params))
     if not isinstance(found, dict) or not isinstance(found.get('items'), list):

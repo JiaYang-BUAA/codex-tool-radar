@@ -71,6 +71,22 @@ class CatalogTests(unittest.TestCase):
             self.catalog(refresh=1)
         self.https.assert_not_called()
 
+    def test_capabilities_are_provider_specific_and_refreshable(self):
+        cache = self.home/'models_cache.json'
+        astra = 'gpt-6.3-astra'
+        row = {'visibility':'list', 'slug':astra, 'supported_reasoning_levels':[
+            {'effort':x} for x in ('max','medium','medium','ultra','persistent',[],None)]}
+        atomic_json(cache, {'models':[row, {'visibility':'hide','slug':'secret'}]})
+        snapshot = self.server.snapshot()
+        levels = snapshot['effort_options']
+        self.assertEqual(('low','medium','high','xhigh','max'),levels['openai'][astra])
+        self.assertEqual(('medium','max'),levels['codex'][astra])
+        self.assertNotIn('secret', levels['codex'])
+        row['supported_reasoning_levels'] = [{'effort':'low'}, None]
+        atomic_json(cache, {'models':[row]})
+        self.assertEqual(('low',),self.catalog('codex',True)['efforts'][astra])
+        self.https.assert_not_called()
+
 
 class Preferences(unittest.TestCase):
     def setUp(self):
@@ -99,6 +115,34 @@ class Preferences(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.save(min_stars=bad)
         self.assertEqual(load_settings(self.home)['min_stars'],500)
+
+    def test_max_round_trip_and_rejection_for_incompatible_models(self):
+        astra = 'gpt-6.3-astra'
+        selected = self.save(model_provider='openai', api_model=astra, reasoning_effort='max')
+        self.assertEqual('max', load_settings(self.home)['reasoning_effort'])
+        for model, effort in ((astra,'none'), (astra,'ultra'), (astra,'persistent'),
+                              ('gpt-5.4','max'), ('unknown','max'), ('gpt-5.1','xhigh')):
+            with self.assertRaises(ValueError):
+                self.save(api_model=model, reasoning_effort=effort)
+        self.assertEqual(selected, load_settings(self.home))
+        self.assertEqual('xhigh',self.save(api_model='gpt-5.4-2026-03-05')['reasoning_effort'])
+        self.assertEqual('none',self.save(reasoning_effort='none')['reasoning_effort'])
+        self.assertEqual('low',self.save(api_model=astra)['reasoning_effort'])
+        self.assertEqual('default',self.save(api_model='gpt-4.1')['reasoning_effort'])
+
+    def test_codex_max_requires_declared_support_and_handles_cache_changes(self):
+        cache = self.home/'models_cache.json'
+        model = 'custom-codex'
+        atomic_json(cache, {'models':[{'visibility':'list', 'slug':model,
+                    'supported_reasoning_levels':[{'effort':'low'}, {'effort':'max'}]}]})
+        self.save(codex_model=model, reasoning_effort='max')
+        self.assertEqual('max', load_settings(self.home)['reasoning_effort'])
+        with self.assertRaises(ValueError):
+            self.save(reasoning_effort='high')
+        before = self.config.read_bytes()
+        atomic_json(cache, {'models':[]})
+        self.assertEqual('xhigh', load_settings(self.home)['reasoning_effort'])
+        self.assertEqual(before,self.config.read_bytes())
 
     def test_invalid_or_missing_fields(self):
         atomic_json(self.config, {'recommend_hours': 6})
@@ -162,6 +206,10 @@ class ApiTests(unittest.TestCase):
         self.assertEqual('test-model',data['model'])
         self.assertEqual(PLAN_SCHEMA,data['text']['format']['schema'])
         http.close.assert_called_once()
+        _run_api('test', PLAN_SCHEMA, 'gpt-6.3-astra', 'max')
+        self.assertEqual({'effort':'max'}, json.loads(http.request.call_args.kwargs['body'])['reasoning'])
+        _run_api('test', PLAN_SCHEMA, 'gpt-4.1', 'default')
+        self.assertNotIn('reasoning', json.loads(http.request.call_args.kwargs['body']))
 
     @patch('http.client.HTTPSConnection')
     def test_no_redirect_retry_or_raw_error(self, https):
@@ -175,6 +223,83 @@ class ApiTests(unittest.TestCase):
             self.assertNotIn('private', str(exc.exception))
             self.assertNotIn('test-local', str(exc.exception))
         self.assertEqual(6, http.request.call_count)
+
+    def assert_api_error(self, code):
+        with self.assertRaises(ModelError) as exc:
+            _run_api('private-input', PLAN_SCHEMA, 'test-model', 'medium')
+        self.assertEqual(code, exc.exception.code)
+        self.assertNotIn('private', str(exc.exception))
+        self.assertNotIn('test-local', str(exc.exception))
+
+    @patch('http.client.HTTPSConnection')
+    def test_http_errors_distinguish_billing_rate_limit_and_permissions(self, https):
+        response = https.return_value.getresponse.return_value
+        cases = [
+            (302, {}, 'api_redirect'), (400, {}, 'api_model'), (401, {}, 'invalid_key'),
+            (403, {}, 'api_permission'), (404, {'code':'model_not_found'}, 'api_model'),
+            (400, {'code':'context_length_exceeded'}, 'api_input_limit'),
+            (429, {'code':'rate_limit_exceeded'}, 'api_rate_limit'),
+            (429, {'type':'rate_limit_error'}, 'api_rate_limit'),
+            (429, {'type':'insufficient_quota'}, 'api_quota'),
+            (429, {'code':'credit_balance_exhausted'}, 'api_quota'),
+            (429, {'code':'project_spend_limit_exceeded'}, 'api_quota'),
+            (429, {'code':['private-unknown']}, 'api_limit'),
+            (500, {}, 'api_server'), (503, {}, 'api_server'), (504, {}, 'api_timeout'),
+        ]
+        for status, error, expected in cases:
+            with self.subTest(status=status, error=error):
+                response.status = status
+                response.read.return_value = json.dumps({'error':{**error,'message':'private-text'}}).encode()
+                self.assert_api_error(expected)
+        self.assertEqual(len(cases), https.return_value.request.call_count)
+        self.assertEqual(len(cases), https.return_value.close.call_count)
+
+    @patch('http.client.HTTPSConnection')
+    def test_transport_errors_do_not_leak_exception_text(self, https):
+        from socket import gaierror
+        from ssl import SSLError
+        from http.client import IncompleteRead
+        http = https.return_value
+        for exc, expected in [(TimeoutError, 'api_timeout'), (SSLError, 'api_tls'), (gaierror, 'api_dns'),
+                              (ConnectionResetError, 'api_network'), (IncompleteRead, 'api_network')]:
+            with self.subTest(exc=exc):
+                http.getresponse.side_effect = exc('private-transport')
+                self.assert_api_error(expected)
+        http.getresponse.side_effect = None
+        response = http.getresponse.return_value
+        response.read.side_effect = TimeoutError('private-read')
+        response.status = 429
+        self.assert_api_error('api_limit')
+        response.status = 200
+        self.assert_api_error('api_timeout')
+        https.side_effect = SSLError('private-handshake')
+        self.assert_api_error('api_tls')
+
+    @patch('http.client.HTTPSConnection')
+    def test_failed_incomplete_refusal_and_invalid_output(self, https):
+        response = https.return_value.getresponse.return_value
+        response.status = 200
+        def completed(part):
+            return {'status':'completed','output':[{'type':'message','role':'assistant','content':[part]}]}
+        for payload, code in [
+            ({'status':'failed','error':{'code':'server_error','message':'private-detail'}}, 'api_server'),
+            ({'status':'failed','error':{'code':'private-provider-error'}}, 'api_failed'),
+            ({'status':'incomplete','incomplete_details':{'reason':'max_output_tokens'}}, 'api_output_limit'),
+            ({'status':'incomplete','incomplete_details':{'reason':'content_filter'}}, 'api_refusal'),
+            ({'status':'incomplete'}, 'api_incomplete'),
+            (completed({'type':'refusal','refusal':'private-output'}), 'api_refusal'),
+            (completed({'type':'output_text','text':'private-output'}), 'api_format'),
+            (completed({'type':'output_text','text':'[]'}), 'api_format'),
+            ({'status':'completed','output':[]}, 'api_format'),
+            ({'status':'completed','output':[{'type':'tool_call'}]}, 'api_format'),
+            ([], 'api_format'),
+        ]:
+            with self.subTest(code=code):
+                response.read.return_value = json.dumps(payload).encode()
+                self.assert_api_error(code)
+        response.read.return_value = b' '*4_000_001
+        self.assert_api_error('api_too_large')
+        response.read.assert_called_with(4_000_001)
 
     @patch('radar.model_recommend.scan',return_value={'items':[]})
     @patch('radar.model_recommend.recent_work',return_value={})

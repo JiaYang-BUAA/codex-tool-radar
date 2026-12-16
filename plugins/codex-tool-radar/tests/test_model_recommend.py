@@ -153,7 +153,7 @@ class ExpansionTests(unittest.TestCase):
         result=self.recommend([['first'],['third']])
         self.assertEqual([c['full_name'] for c in result['candidates']],['demo/first','demo/third'])
         self.assertEqual(result['search_stats'],dict(queries_attempted=3,queries_succeeded=3,
-            verified=3,evaluated=3,rounds=2))
+            verified=3,evaluated=3,rounds=2,pool_size=3,titles_analyzed=0,titles_sampled=0))
         self.assertEqual(self.prompts[1]['already_selected'],['demo/first'])
         self.assertEqual([c['candidate_id'] for c in self.prompts[1]['candidates']],['demo/third'])
         self.assertNotIn('readme_excerpt',json.dumps(result))
@@ -201,6 +201,6 @@ class ExpansionTests(unittest.TestCase):
     def test_bounded_pool_across_rounds(self,*_):
         self.hits=[[f'file{n}' for n in range(60)], ['other'], [f'new{n}' for n in range(30)]]
         result=self.recommend([[],[]],limit=8)
-        self.assertEqual([len(p['candidates']) for p in self.prompts],[32,18])
-        self.assertEqual(result['search_stats']['verified'],50)
+        self.assertEqual([len(p['candidates']) for p in self.prompts],[40,20])
+        self.assertEqual(result['search_stats']['verified'],60)
         self.assertEqual(self.prompts[0]['candidates'][1]['candidate_id'],'demo/other')

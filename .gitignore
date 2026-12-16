@@ -1,0 +1,15 @@
+node_modules/
+__pycache__/
+*.pyc
+*.log
+.env
+.env.*
+*.sqlite*
+reports/
+.test-state/
+.taste-skill/
+shots/
+out/
+.vscode/
+.DS_Store
+Thumbs.db

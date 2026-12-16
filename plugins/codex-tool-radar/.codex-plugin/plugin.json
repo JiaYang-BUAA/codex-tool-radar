@@ -1,6 +1,6 @@
 {
   "name": "codex-tool-radar",
-  "version": "0.8.3",
+  "version": "0.9.2",
   "description": "根据近期 Codex 工作从 GitHub 发现有用工具，检查 Skill、MCP 和插件的可核实更新。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
@@ -24,5 +24,6 @@
   },
   "author": {
     "name": "JiaYang-BUAA"
-  }
+  },
+  "repository": "https://github.com/JiaYang-BUAA/codex-tool-radar"
 }

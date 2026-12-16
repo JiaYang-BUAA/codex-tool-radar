@@ -27,13 +27,8 @@ def weighted_titles(context):
             yield title, 2 if stamp and stamp >= cutoff else 1
 
 
-def recent_work(home: Path, days=14, limit=30) -> dict:
-    """Return titles and observed calls only; usage coverage is explicitly partial."""
-    home = Path(home)
-    if days <= 0 or limit <= 0:
-        raise ValueError('days and limit must be positive')
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    warnings = []
+def indexed_threads(home: Path, cutoff: datetime, warnings: list):
+    """Latest title per thread since cutoff, without reading any conversation body."""
     threads = {}
     index = home / 'session_index.jsonl'
     try:
@@ -53,10 +48,20 @@ def recent_work(home: Path, days=14, limit=30) -> dict:
                     warnings.append('Malformed session index entry skipped.')
     except OSError:
         warnings.append('Session index unavailable; use the host chat-history tools if available.')
-    counts = Counter()
     ordered = sorted(threads.values(), key=lambda t: t[0], reverse=True)
-    selected = [thread for _, thread in ordered
-                if thread['title'].strip().casefold() != 'guardian review'][:limit]
+    return [thread for _, thread in ordered
+            if thread['title'].strip().casefold() != 'guardian review']
+
+
+def recent_work(home: Path, days=14, limit=30) -> dict:
+    """Use limit=None for a whole window of titles. Usage sampling stays bounded."""
+    home = Path(home)
+    if days <= 0 or (limit is not None and limit <= 0):
+        raise ValueError('days and limit must be positive')
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    warnings = []
+    counts = Counter()
+    selected = indexed_threads(home, cutoff, warnings)[:limit]
     db_examined = 0
     db_threads = set()
     db_path = home / 'thread_history_1.sqlite'

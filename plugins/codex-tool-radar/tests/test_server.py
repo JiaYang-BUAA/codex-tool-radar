@@ -4,6 +4,8 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+from radar.scheduler import process_lock
 from radar.model_config import MODEL_DEFAULTS
 from radar.server import RadarServer, URI, VERSION
 
@@ -41,7 +43,7 @@ class ServerTests(unittest.TestCase):
         entry = self.call('tools/list')['result']['tools'][0]
         self.assertEqual(entry['_meta']['ui']['resourceUri'], URI)
         self.assertEqual(entry['_meta']['openai/outputTemplate'], URI)
-        for uri in (URI, 'ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html', 'ui://tool-radar/0.5.0/app.html', 'ui://tool-radar/0.5.3/app.html', 'ui://tool-radar/0.6.0/app.html', 'ui://tool-radar/0.6.1/app.html', 'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html', 'ui://tool-radar/0.7.1/app.html', 'ui://tool-radar/0.7.2/app.html', 'ui://tool-radar/0.8.0/app.html', 'ui://tool-radar/0.8.1/app.html', 'ui://tool-radar/0.8.2/app.html'):
+        for uri in (URI, 'ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html', 'ui://tool-radar/0.5.0/app.html', 'ui://tool-radar/0.5.3/app.html', 'ui://tool-radar/0.6.0/app.html', 'ui://tool-radar/0.6.1/app.html', 'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html', 'ui://tool-radar/0.7.1/app.html', 'ui://tool-radar/0.7.2/app.html', 'ui://tool-radar/0.8.0/app.html', 'ui://tool-radar/0.8.1/app.html', 'ui://tool-radar/0.8.2/app.html', 'ui://tool-radar/0.8.3/app.html'):
             resource = self.call('resources/read', {'uri': uri})['result']['contents'][0]
             self.assertEqual(resource['uri'], uri)
             self.assertEqual(resource['mimeType'], 'text/html;profile=mcp-app')
@@ -76,6 +78,68 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(2, len(data['warnings']))
         (directory.parent/'settings.json').write_bytes(bytes(32))
         self.assertIsNone(self.server.snapshot()['settings'])
+
+    def test_interest_updates_are_app_only_partial_and_serialized(self):
+        spec = next(t for t in self.call('tools/list')['result']['tools'] if t['name']=='radar_interests')
+        self.assertEqual(spec['_meta']['ui']['visibility'], ['app'])
+        self.assertFalse(spec['annotations']['readOnlyHint'])
+        self.assertFalse(spec['annotations']['openWorldHint'])
+        self.assertEqual(spec['inputSchema']['required'], ['modes'])
+
+        def save(modes):
+            return self.call('tools/call', {'name':'radar_interests','arguments':{'modes':modes}})
+
+        def current():
+            return self.call('tools/call', {'name':'radar_snapshot'})['result']['structuredContent']['interests']
+
+        initial = current()
+        self.assertGreaterEqual(len(initial), 2)
+        schema = spec['inputSchema']['properties']['modes']
+        self.assertFalse(schema['additionalProperties'])
+        self.assertEqual(set(schema['properties']), {item['id'] for item in initial})
+        a, b = (item['id'] for item in initial[:2])
+        self.assertTrue(all(item['mode']=='auto' for item in initial))
+        save({a:'pin'})
+        options = save({b:'off'})['result']['structuredContent']['interests']
+        self.assertEqual({item['id']:item['mode'] for item in options},
+                         {item['id']:{a:'pin', b:'off'}.get(item['id'],'auto') for item in initial})
+        for bad in (None, [], {}, {a:False}, {a:'bad'}, {a:'auto','missing-topic':'pin'}):
+            self.assertIn('error', save(bad))
+        with process_lock(self.server.report_dir.parent/'interests.lock'):
+            self.assertTrue(save({a:'auto'})['result']['isError'])
+        self.assertEqual(current(), options)
+        self.assertEqual(save({a:'auto',b:'auto'})['result']['structuredContent']['interests'], initial)
+        self.assertFalse((self.server.report_dir.parent/'settings.json').exists())
+
+    def test_unavailable_interests_leave_snapshot_usable(self):
+        with patch('radar.server.interests.interest_options', side_effect=ValueError('private')):
+            result = self.server.snapshot()
+        self.assertEqual(result['interests'], [])
+        self.assertTrue(any('长期关注' in w for w in result['warnings']))
+        self.assertNotIn('private', str(result['warnings']))
+        self.assertEqual(result['settings']['work_days'], 7)
+
+    def test_discovery_panel_keeps_decisions_without_bulk_inputs(self):
+        record = {'repo':'org/project','channels':['recent','tools'],'stage':'selected','reason':'适合当前工作'}
+        card = {'full_name':'org/project','discovery_channels':['recent','tools'],'project_name':'project'}
+        report = {'candidates':[dict(card, readme_excerpt='private-excerpt')],
+                  'discovery_log':[dict(record, readme='private-data')]*1030,
+                  'search_stats':{'titles_analyzed':72,'pool_size':1030},
+                  'errors':[{'code':'readme_unavailable','query':'private-query'}],
+                  'work_titles':['private-title']}
+        self.server.runner = lambda *a, **k: subprocess.CompletedProcess([], 0, json.dumps(report), '')
+        job = self.wait_job(self.server.start('recommend')['job_id'])
+        self.assertEqual(job['status'],'completed')
+        panel = self.server.snapshot()['reports']['recommend']
+        self.assertEqual(job['result'],panel)
+        self.assertEqual(panel['candidates'],[card])
+        self.assertEqual(panel['search_stats'],report['search_stats'])
+        self.assertEqual(panel['errors'],[{'code':'readme_unavailable'}])
+        self.assertEqual(panel['discovery_log'],[record]*1024)
+        self.assertEqual(panel['discovery_log_total'],1030)
+        self.assertNotIn('private-',json.dumps(panel))
+        raw = json.loads((self.server.report_dir/'recommend.json').read_text(encoding='utf-8'))
+        self.assertEqual(raw['discovery_log'],report['discovery_log'])
 
     def test_busy_different_action_cannot_be_mistaken_for_success(self):
         self.server.jobs['test'] = {'status': 'running', 'action': 'updates', 'job_id': 'test'}

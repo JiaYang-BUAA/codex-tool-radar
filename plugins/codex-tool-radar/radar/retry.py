@@ -1,0 +1,161 @@
+"""Cross-process progress and one short-lived, user-protected recommendation checkpoint."""
+import base64
+import ctypes
+from datetime import datetime, timezone
+import hashlib
+import json
+import re
+import time
+
+from . import rec_history
+from .key_store import _dpapi
+from .model_config import MESSAGES, ModelError, api_key, key_status
+from .state import atomic_json, read_json
+
+STAGES = ('prepare', 'planning', 'search', 'ranking', 'extra_search', 'extra_ranking', 'saving')
+PROGRESS = 'recommend-progress.json'
+CHECKPOINT = 'recommend-resume.json'
+MAX_BYTES = 2_000_000
+TTL = 3600
+
+
+def valid_id(value):
+    return isinstance(value, str) and re.fullmatch('[a-f0-9]{32}', value) is not None
+
+
+def _fingerprint(state, settings):
+    # Do not hash changing work titles. Re-read them on retry. A new "shown"
+    # record (the partial result) is not a user change to the recommendation policy.
+    prefs = {k:v for k,v in settings.items() if k not in ('updates_hours','recommend_hours')}
+    if prefs['model_provider'] == 'openai':
+        status = key_status(state.parent)
+        prefs['credential'] = status['catalog_revision'] or api_key()
+    prefs['interests'] = read_json(state/'interests.json', {})
+    prefs['feedback'] = {k:v['feedback'] for k,v in rec_history.stored(state).items()
+                         if v.get('feedback') in ('accepted', 'rejected')}
+    return hashlib.sha256(json.dumps(prefs, sort_keys=True).encode()).hexdigest()
+
+
+def _load(state, settings, ident):
+    if not valid_id(ident) or not settings or not settings.get('use_codex_model'):
+        return None
+    try:
+        record = read_json(state/CHECKPOINT, {}, max_bytes=MAX_BYTES)
+        if record.get('id') != ident:
+            return None
+        data = base64.b64decode(record['data'], validate=True)
+        if not data:
+            return None
+        raw = _dpapi(ctypes.create_string_buffer(data), len(data), protect=False)
+        entry = json.loads(raw)
+        if (entry['id'] == ident and entry['stage'] in ('search', 'ranking', 'extra_search', 'saving')
+                and 0 <= time.time() - entry['at'] < TTL
+                and entry['fingerprint'] == _fingerprint(state, settings)):
+            return entry
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def progress(state, ident):
+    if valid_id(ident):
+        try:
+            data = read_json(state/PROGRESS, {}, max_bytes=2048)
+            if data.get('id') == ident and data.get('stage') in STAGES:
+                return data['stage']
+        except (ValueError, OSError):
+            pass
+    return 'prepare'
+
+
+def status(state, run, settings):
+    """Return only safe, bounded fields to the dashboard, including for old runs."""
+    if not isinstance(run, dict) or run.get('status') not in ('running','failed','partial','completed'):
+        return None
+    view = {'status':run['status'], 'can_resume':False}
+    for key in ('started_at', 'completed_at'):
+        try:
+            stamp = datetime.fromisoformat(run.get(key))
+            if stamp.tzinfo:
+                view[key] = stamp.isoformat()
+        except (ValueError, TypeError):
+            pass
+    ident = run.get('run_id')
+    code = run.get('error_code')
+    if view['status'] == 'running':
+        view['stage'] = progress(state, ident)
+        start = view.get('started_at')
+        if not start or not -60 <= (datetime.now(timezone.utc)-datetime.fromisoformat(start)).total_seconds() <= 960:
+            view.update(status='failed', error='上次推荐长时间没有完成记录，进程可能已中断。')
+    elif run.get('stage') in STAGES:
+        view['stage'] = run['stage']
+    if view['status'] in ('failed', 'partial'):
+        if isinstance(code, str) and code in MESSAGES:
+            view['error'] = MESSAGES[code]
+        elif view.get('stage') == 'saving':
+            view.setdefault('error', '本地保存未完成，请检查磁盘空间和文件访问权限。')
+        elif valid_id(ident):
+            view.setdefault('error','推荐任务中断，请检查本机服务和文件访问权限。')
+        checkpoint = _load(state, settings, ident)
+        if not checkpoint and view.get('stage') == 'prepare':
+            checkpoint = _load(state, settings, run.get('resume_source'))
+        # Never offer a paid stage that has already finished.
+        if checkpoint and view.get('stage') == 'saving' and checkpoint['stage'] != 'saving':
+            checkpoint = None
+        if checkpoint and view.get('stage') == 'extra_search' and checkpoint['stage'] == 'ranking':
+            checkpoint = None
+        if checkpoint:
+            view.update(can_resume=True, resume_id=checkpoint['id'], resume_stage=checkpoint['stage'])
+    return view
+
+
+def clear(state):
+    # No .bak copies of private intermediate data. Clear only our own cache.
+    try:
+        if (state/CHECKPOINT).is_file():
+            atomic_json(state/CHECKPOINT, {}, backup=False)
+    except OSError:
+        pass
+
+
+class Attempt:
+    def __init__(self, state, settings, ident, resume_id=None):
+        if not valid_id(ident):
+            raise ValueError('Invalid attempt')
+        self.state, self.ident = state, ident
+        self.previous = _load(state, settings, resume_id) if resume_id else None
+        if resume_id and not self.previous:
+            raise ModelError('resume_invalid')
+        self.at = self.previous['at'] if self.previous else time.time()
+        self.round_id = self.previous['round_id'] if self.previous else ident
+        self.fingerprint = None
+        if settings.get('use_codex_model'):
+            try:
+                self.fingerprint = self.previous['fingerprint'] if self.previous else _fingerprint(state, settings)
+            except (ValueError, OSError):
+                pass
+        if not self.previous:
+            clear(state)
+        self.stage('prepare')
+
+    def stage(self, stage):
+        try:
+            atomic_json(self.state/PROGRESS, {'id':self.ident,'stage':stage}, backup=False)
+        except OSError:
+            pass  # A display-only failure must not interrupt an in-flight model call.
+
+    def save(self, stage, plan, **fields):
+        if not self.fingerprint:
+            return
+        try:
+            # Never cache the local work summary, API key, raw responses or prompts.
+            raw = json.dumps(dict(id=self.ident, at=self.at, round_id=self.round_id,
+                fingerprint=self.fingerprint, stage=stage, plan=plan, **fields), ensure_ascii=False).encode()
+            if len(raw) > 1_400_000:
+                raise ValueError('Checkpoint too large')
+            sealed = _dpapi(ctypes.create_string_buffer(raw), len(raw), protect=True)
+            atomic_json(self.state/CHECKPOINT, {'id':self.ident,'data':base64.b64encode(sealed).decode('ascii')},
+                        backup=False)
+        except (OSError, TypeError, ValueError):
+            # Do not silently fall back to plaintext or an older, costlier stage.
+            clear(self.state)
