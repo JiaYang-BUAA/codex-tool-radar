@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+const {JSDOM} = createRequire(new URL('../ui/package.json', import.meta.url))('jsdom');
 const root = new URL('../', import.meta.url);
 const config = JSON.parse(readFileSync(new URL('.mcp.json', root), 'utf8')).mcpServers['tool-radar'];
 const client = new Client({ name: 'radar-smoke', version: '1' });
@@ -14,7 +16,7 @@ try {
     env: {CODEX_HOME: sandbox} }));
   console.log('connected');
   const listed = await client.listTools();
-  for (const name of ['radar_open','radar_snapshot','radar_run','radar_job','radar_settings','radar_key_public','radar_history','radar_feedback','radar_models']) if (!listed.tools.some(tool => tool.name === name)) throw Error('Missing tool ' + name);
+  for (const name of ['radar_open','radar_snapshot','radar_run','radar_job','radar_settings','radar_key_public','radar_history','radar_feedback','radar_models','radar_test_connection','radar_github_quota','radar_github_token']) if (!listed.tools.some(tool => tool.name === name)) throw Error('Missing tool ' + name);
   const entry = listed.tools.find(tool => tool.name === 'radar_open');
   const resource = await client.readResource({ uri: entry._meta.ui.resourceUri });
   const opened = await client.callTool({ name: 'radar_open' });
@@ -24,10 +26,28 @@ try {
   if (!resource.contents[0].text.includes('工具雷达')) throw Error('Missing UI');
   const initial = (await client.callTool({name:'radar_snapshot',arguments:{}})).structuredContent;
   if (initial.settings.work_days !== 7 || initial.settings.repeat_days !== 0) throw Error('Invalid defaults');
+  if (initial.recommendation_failures?.length !== 0) throw Error('New home contains failures');
+  if (initial.api_key_source === 'none') {
+    const probe = (await client.callTool({name:'radar_test_connection',arguments:{}})).structuredContent;
+    if (probe.ok || probe.code !== 'missing_key' || probe.attempts !== 0) throw Error('Unexpected credential probe');
+  }
   const astra = 'gpt-6.3-astra';
   if (initial.effort_options.openai[astra].join() !== 'low,medium,high,xhigh,max') throw Error('Astra effort list');
   if (!listed.tools.find(t=>t.name==='radar_settings').inputSchema.properties.reasoning_effort.enum.includes('max')) throw Error('Missing max in schema');
-  for (const v of ['0.9.0','0.9.1']) {
+  if (initial.usage_runs?.length !== 0) throw Error('New home contains usage history');
+  const page = new JSDOM(resource.contents[0].text).window.document;
+  const calls = page.querySelector('#calls[data-panel="calls"]');
+  const workspace = page.querySelector('[data-panel="workspace"]');
+  if (!calls || page.querySelector('[data-tab="calls"]')?.textContent.trim() !== '调用记录')
+    throw Error('Missing call history tab or panel');
+  for (const id of ['model-usage', 'recommend-failures']) {
+    if (!calls.querySelector('#' + id) || page.querySelectorAll('#' + id).length !== 1)
+      throw Error('Call history should exclusively contain ' + id);
+  }
+  if (!workspace?.querySelector('#recommend-run') || !workspace.querySelector('#resume-recommend'))
+    throw Error('The workspace must retain progress and resume controls');
+  page.defaultView.close();
+  for (const v of ['0.9.0','0.9.1','0.9.2','0.9.3','0.9.4']) {
     const previous = await client.readResource({uri:'ui://tool-radar/'+v+'/app.html'});
     if (previous.contents[0].text !== resource.contents[0].text) throw Error('Old panel resource mismatch');
   }

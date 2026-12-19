@@ -14,16 +14,28 @@ from .state import atomic_json, read_json
 # are added by application code after validation, never by a model.
 TECH = {'2d','3d','4d','2fa','3mf','h264','h265','h.264','h.265','av1','vp9','webgl2',
         'webgpu','gltf2','html5','css3','ipv6','utf8','utf-8','mp3','mp4','ffmpeg','openmp',
-        'sqlite3','python3','pytorch3d','ros2','qt5','qt6','d3.js','d3','three.js','oauth2'}
+        'sqlite3','python3','pytorch3d','ros2','qt5','qt6','d3.js','d3','three.js','oauth2','node.js','next.js','vue.js','asp.net','.net'}
+
+
+def query_text_allowed(query):
+    # Whole technical words like HTTP and GitHub are normal search terms.
+    # Never strip forbidden fragments and send the rest of a suspect query.
+    return bool(isinstance(query, str) and re.fullmatch(r'[a-zA-Z0-9 +#.-]{1,100}', query)
+                and not re.search(r'(?<![a-z])sk-|sk-(?:proj|svcacct|admin)-|gh[pousr]_|github_pat_|'
+                                  r'password|secret|credentials?|\bowner\b|api[ -]?key|private[ -]?key|'
+                                  r'(?:access|auth|bearer|github|refresh|session)[ -]?token|https?[-.]',
+                                  query, re.I))
 
 
 def valid_query(query):
-    if not isinstance(query,str) or not 4 <= len(query) <= 100 or not query.isascii():
-        return False
-    if not re.fullmatch(r'[a-zA-Z0-9 +#.-]+',query) or re.search(
-            r'github|https?|token|password|secret|sk-|ghp|owner|api[ -]?key|private[ -]?key',query,re.I):
+    if not query_text_allowed(query) or len(query) < 4:
         return False
     terms = query.lower().split()
+    # Permit familiar public usage phrases, not arbitrary values after "token".
+    if any('token' in word and word not in ('tokenizer','tokenization','tokens') for word in terms):
+        if ' '.join(terms) not in ('token counting','token usage','token counter','token estimation',
+                                    'token tracking','token cost','llm token counting','llm token usage'):
+            return False
     return 2 <= len(terms) <= 8 and all(word in TECH or re.fullmatch(
         r'[a-z][a-z-]{0,29}(?:\+\+|#)?', word) for word in terms)
 
@@ -107,8 +119,11 @@ class Discovery:
                 hits = list(recommendation_repos(github,query,20,self.result['min_stars'],
                             best_match=True,warnings=warnings,sort_stars=trend))
                 return hits,warnings,query
-            except (GitHubError,ValueError,KeyError):
-                return None,[{'query':query,'code':'search_failed','error':'GitHub 搜索请求失败。'}],query
+            except (GitHubError,ValueError,KeyError) as exc:
+                code = getattr(exc,'code',None)
+                if code not in ('github_rate_limit','github_auth'):
+                    code = 'search_failed'
+                return None,[{'query':query,'code':code,'error':'GitHub 搜索请求失败。'}],query
 
         grouped = {}
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -183,11 +198,16 @@ class Discovery:
                         break
         return queue
 
-    def finish(self):
+    def finish(self, *, before_samples=None):
         for item in self.result['candidates']:
-            self.mark(item['full_name'],'selected','已通过核验并入选。')
+            if self.result['search_stats'].get('ranking_fallback'):
+                self.mark(item['full_name'],'verified','已核实项目说明，AI 筛选未完成。')
+            else:
+                self.mark(item['full_name'],'selected','已通过核验并入选。')
         self.result['discovery_log'] = list(self.entries.values())
         self.result['search_stats']['pool_size'] = len(self.entries)
+        if before_samples:
+            before_samples()
         if self.samples and self.state.parent.exists():
             start = (self.at.date()-timedelta(days=7)).isoformat()
             history = {k:v for k,v in self.history.items() if isinstance(v,dict) and any(d>=start for d in v)}

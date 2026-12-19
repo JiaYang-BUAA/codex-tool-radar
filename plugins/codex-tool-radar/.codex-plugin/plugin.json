@@ -1,6 +1,6 @@
 {
   "name": "codex-tool-radar",
-  "version": "0.9.2",
+  "version": "0.10.3",
   "description": "根据近期 Codex 工作从 GitHub 发现有用工具，检查 Skill、MCP 和插件的可核实更新。",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",

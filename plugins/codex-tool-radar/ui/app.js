@@ -1,6 +1,6 @@
 import {App,applyDocumentTheme,applyHostStyleVariables} from '@modelcontextprotocol/ext-apps';
 import {OpenAIExtensions} from '@openai/mcp-extensions/app';
-const version = '0.9.2';
+const version = '0.10.3';
 const app = new App({name: 'codex-tool-radar', version}, {}, {autoResize: false});
 new OpenAIExtensions(app);
 const defaultModel = 'gpt-6.2-sol';
@@ -13,6 +13,7 @@ const defaultSettings = {
 const state = {
   reports: {},
   recommendationRun: null,
+  usageRuns: undefined,
   dismissed: new Set(),
   updatingFeedback: false,
   settings: {...defaultSettings},
@@ -115,6 +116,7 @@ function setTab(name){
   if (name !== 'settings') {
     flushPending();
     clearKeyDraft();
+    clearGithubDraft();
     updateModelFields();
     updateControls();
   }
@@ -124,6 +126,7 @@ function setTab(name){
     button.classList.toggle('active', active);
     button.setAttribute('aria-pressed', String(active));
   }
+  if (name === 'calls' && lastRead && Date.now() - lastRead >= 15000) return snapshot();
   if (name === 'settings') return loadModels();
   if (name === 'history') return loadHistory(0);
 }
@@ -240,6 +243,8 @@ function renderDiscovery(report) {
   const stats = report?.search_stats;
   const info = [];
   if (Number.isSafeInteger(stats?.titles_analyzed)) info.push('分析了 ' + stats.titles_analyzed + ' 个会话标题');
+  if (Number.isSafeInteger(stats?.plan_skipped) && stats.plan_skipped > 0) info.push('已跳过 ' + stats.plan_skipped + ' 组不合规检索词');
+  if (Number.isSafeInteger(stats?.github_cache_hits) && stats.github_cache_hits > 0) info.push('GitHub 缓存命中 ' + stats.github_cache_hits + ' 次');
   if (Number.isSafeInteger(stats?.pool_size)) info.push('候选仓库 ' + stats.pool_size + ' 个');
   const hasLog = Array.isArray(report?.discovery_log) && report.discovery_log.length > 0;
   if (hasLog && Number.isSafeInteger(report.discovery_log_total) && report.discovery_log_total > report.discovery_log.length) {
@@ -424,9 +429,41 @@ function modeLabel(provider, model, effort) {
   return [label, nonempty(model), strength].filter(Boolean).join(' · ');
 }
 const recommendationStages = {
-  prepare: '读取工作记录', planning: '分析近期工作', search: 'GitHub 检索',
+  prepare: '准备推荐', planning: '分析近期工作', search: 'GitHub 检索',
   ranking: 'AI 筛选', extra_search: 'GitHub 补搜', extra_ranking: 'AI 补充筛选', saving: '保存推荐',
 };
+const routes = {__proto__:null, system:'系统代理', environment:'环境变量代理', direct:'直连'};
+const phases = {__proto__:null, connect:'建立连接', send:'发送请求', receive:'接收响应', http:'服务响应'};
+function diagnosticText(text, fallback) {
+  // Only short, public messages belong here. Never echo transport errors or credentials.
+  const s = nonempty(text);
+  return s && s.length <= 240 && !/sk-|gh[pousr]_|github_pat_|bearer\s|:\/\/|[a-z]:\\|[<>]/i.test(s) ? s : fallback;
+}
+function requestDetails(item) {
+  const attempts = Number.isSafeInteger(item.attempts) && item.attempts > 0 ? '尝试 ' + item.attempts + ' 次' : '';
+  return [routes[item.route], phases[item.phase], attempts].filter(Boolean);
+}
+function renderFailures(records) {
+  const panel = $('#recommend-failures');
+  const rows = Array.isArray(records) ? records.filter(r => isRecord(r) &&
+    Object.hasOwn(recommendationStages,r.stage) && nonempty(r.completed_at)).slice(0,10) : [];
+  panel.hidden = !rows.length;
+  $('#failure-count').textContent = rows.length + ' 条';
+  if (panel.hidden) panel.open = false;
+  $('#failure-list').replaceChildren(...rows.map(item => {
+    const row = el('li');
+    row.append(el('strong','', date(item.completed_at, true) + ' · ' + recommendationStages[item.stage]),
+      el('p','',diagnosticText(item.error,'未记录具体原因。')));
+    const details = requestDetails(item);
+    if (/^[a-z_]{2,40}$/.test(nonempty(item.code))) details.push(item.code);
+    if (details.length) row.append(el('small','',details.join(' · ')));
+    return row;
+  }));
+}
+function beforeModelRequest(run) {
+  return ['failed','partial'].includes(run?.status) && run.phase === 'connect' &&
+    ['planning','ranking','extra_ranking'].includes(run.stage);
+}
 function recommendationRunning() {
   return ['queued','running'].includes(state.recommendationRun?.status);
 }
@@ -459,7 +496,9 @@ function renderRecommendationRun() {
   let retained = '';
   if (!panel.hidden && report) {
     const previousPartial = report.partial_error || report.errors?.some(e=>e?.code==='ranking_failed');
-    retained = (partial ? '已保留本轮已选项目' : previousPartial ? '当前显示上次的部分结果' : '当前显示上次成功结果') +
+    retained = (report.search_stats?.ranking_fallback
+      ? (partial ? '当前显示本轮临时候选' : '当前显示上次的临时候选')
+      : partial ? '已保留本轮已选项目' : previousPartial ? '当前显示上次的部分结果' : '当前显示上次成功结果') +
       ' · ' + date(report.generated_at, true);
   }
   displayMessage('#retained-result', retained);
@@ -471,7 +510,9 @@ function renderRecommendationRun() {
   const stage = Object.hasOwn(recommendationStages, run.stage) ? recommendationStages[run.stage] : '生成推荐';
   const when = failed && run.completed_at ? ' · ' + date(run.completed_at) : '';
   displayMessage('#recommend-stage', running ? stage + '中…' : stage + '失败' + when);
-  displayMessage('#recommend-error', failed ? nonempty(run.error) || '本次未记录具体原因，请重新生成。' : '');
+  const explanation = diagnosticText(nonempty(run.error).replace(/<[^>]*>/g,''), '本次未记录具体原因，请重新生成。');
+  displayMessage('#recommend-error', failed ? explanation +
+    (beforeModelRequest(run) ? ' 此阶段未发送模型请求。' : '') : '');
   if (!resume.hidden) {
     const title = run.resume_stage === 'saving' ? '仅重试保存' : '从 ' + recommendationStages[run.resume_stage] + '继续';
     if (resume.textContent !== title) resume.textContent = title;
@@ -480,6 +521,158 @@ function renderRecommendationRun() {
       (state.settings.model_provider === 'openai' ? '，后续 API 调用按量计费。' : '，后续分析消耗 Codex 额度。');
   }
 }
+const usageStates = {__proto__:null, running:'进行中', completed:'已完成', failed:'失败', interrupted:'已中断'};
+const dollars = new Intl.NumberFormat('en-US', {style:'currency', currency:'USD', maximumFractionDigits:6});
+const countFormat = new Intl.NumberFormat('en-US');
+function tokenCount(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+function aggregate(calls, field) {
+  const money = field === 'estimated_usd';
+  let total = 0, known = 0;
+  for (const call of calls) {
+    const n = call[field];
+    if (money ? Number.isFinite(n) && n >= 0 : tokenCount(n)) {
+      total += n;
+      known++;
+    }
+  }
+  const partial = known > 0 && known < calls.length;
+  const pending = calls.every(c => c.status === 'running');
+  const value = !known ? (pending ? (money ? '待估算' : '待返回') : '未知')
+    : !money ? countFormat.format(total) : total > 0 && total < .000001 ? '<$0.000001' : dollars.format(total);
+  return {value,partial,known};
+}
+function usageBreakdown(name, value, parts) {
+  const total = tokenCount(value) ? countFormat.format(value) : '未知';
+  const included = Object.entries(parts).filter(([,n]) => tokenCount(n)).map(([part,n]) => part + ' ' + countFormat.format(n));
+  return name + ' ' + total + (included.length ? '（含' + included.join('、') + '）' : '');
+}
+function renderOverview(runs) {
+  const target = $('#calls-overview');
+  target.hidden = !runs.length;
+  $('#calls-scope').textContent = runs.length ? '最近 ' + runs.length + ' 次有调用的任务' : '';
+  const cards = [];
+  const calls = runs.flatMap(run => run.calls);
+  const add = (title, metric, unit='') => {
+    const group = el('div','calls-stat');
+    const value = el('dd','',metric.value);
+    if (unit) value.append(el('span','calls-unit',unit));
+    const label = el('dt','',title);
+    if (metric.partial) label.append(el('span','partial-tag','仅已知'));
+    group.append(label, value);
+    cards.push(group);
+  };
+  if (calls.length) {
+    add('模型调用', {value:countFormat.format(calls.length)}, '次');
+    add('Token 总量', aggregate(calls,'total_tokens'));
+    for (const [source, title] of [['openai','API 预估费用'],['codex','Codex 等价费用']]) {
+      const rows = runs.filter(r => r.provider === source).flatMap(r => r.calls);
+      if (rows.length) add(title, aggregate(rows,'estimated_usd'));
+    }
+  }
+  target.replaceChildren(...cards);
+  const notes = [];
+  if (runs.some(r => r.provider === 'openai')) notes.push('API 费用为估算值，实际费用以账单为准。');
+  if (runs.some(r => r.provider === 'codex')) notes.push('Codex 账号按 API 标准价折算，仅供比较。');
+  if (calls.some(c => !tokenCount(c.total_tokens) || !Number.isFinite(c.estimated_usd) || c.estimated_usd < 0))
+    notes.push('合计仅含已知数据。');
+  displayMessage('#usage-note',notes.join(''));
+}
+function usageBadge(status) {
+  const badge = el('span','usage-state',usageStates[status] || '未知');
+  if (Object.hasOwn(usageStates,status)) badge.dataset.status = status;
+  return badge;
+}
+function usageTime(value) {
+  const stamp = new Date(value);
+  if (!value || !Number.isFinite(stamp.valueOf())) return ['时间未知',''];
+  return [stamp.toLocaleDateString('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'}),
+    stamp.toLocaleTimeString('zh-CN',{hourCycle:'h23',hour:'2-digit',minute:'2-digit',second:'2-digit'})];
+}
+function callDetail(call, run) {
+  const row = el('li');
+  const stage = Object.hasOwn(recommendationStages,call.stage) ? recommendationStages[call.stage] : '模型调用';
+  const tokens = aggregate([call],'total_tokens'), cost = aggregate([call],'estimated_usd');
+  const head = el('div','usage-call-head');
+  const amount = cost.known ? (run.provider === 'codex' ? 'API 等价 ' : '预估 ') + cost.value : '费用' + cost.value;
+  head.append(el('strong','',stage), usageBadge(call.status),
+    el('span','usage-tokens',tokens.known ? tokens.value + ' Token' : 'Token ' + tokens.value),
+    el('span','usage-price',amount));
+  const details = el('div','usage-call-data');
+  const model = validModel(call.model) ? call.model : validModel(run.model) ? run.model : '模型未知';
+  details.append(el('span','',[usageTime(call.at)[1],model].filter(Boolean).join(' · ')),
+    el('span','',usageBreakdown('输入',call.input_tokens,{'缓存命中':call.cached_input_tokens,'缓存写入':call.cache_write_tokens})),
+    el('span','',usageBreakdown('输出',call.output_tokens,{'推理':call.reasoning_tokens})));
+  row.append(head,details);
+  return row;
+}
+function usageRow(run, open) {
+  const row = el('details','usage-run');
+  row.dataset.id = run.run_id;
+  row.dataset.provider = run.provider;
+  row.open = open;
+  const summary = el('summary','');
+  const [day, clock] = usageTime(run.started_at);
+  const time = el('span','usage-time',day);
+  time.append(el('small','',clock));
+  const model = el('span','usage-model',validModel(run.model) ? run.model : '模型未知');
+  model.append(el('small','',run.provider === 'codex' ? 'Codex 账号' : 'OpenAI API'));
+  const tokens = aggregate(run.calls,'total_tokens');
+  const price = aggregate(run.calls,'estimated_usd');
+  const metric = (cls, m, title) => {
+    const node = el('span',cls,m.value);
+    if (!m.known) node.classList.add('unavailable');
+    if (m.partial) node.append(el('small','', '仅已知'));
+    node.title = title + (m.partial ? '（仅含已知数据）' : '');
+    return node;
+  };
+  summary.append(time,model,usageBadge(run.status),el('span','usage-count-cell',run.calls.length+' 次'),
+    metric('usage-tokens',tokens,'Token 总量'),
+    metric('usage-price',price,run.provider === 'codex' ? 'API 等价费用' : 'API 预估费用'),
+    el('span','calls-chevron'));
+  const list = el('ol','usage-calls');
+  list.append(...run.calls.map(call => callDetail(call,run)));
+  row.append(summary,list);
+  return row;
+}
+function filterUsage() {
+  const provider = $('#calls-provider').value, status = $('#calls-status').value;
+  const runs = state.usageRuns || [];
+  let shown = 0;
+  const rows = $('#usage-runs').children;
+  runs.forEach((run,i) => {
+    rows[i].hidden = (provider !== 'all' && run.provider !== provider) || (status !== 'all' && run.status !== status);
+    if (!rows[i].hidden) shown++;
+  });
+  $('#model-usage').hidden = !shown;
+  $('.calls-filters').hidden = !runs.length;
+  displayMessage('#usage-empty',shown ? '' : runs.length ? '没有符合筛选条件的任务。'
+    : state.usageRuns ? '还没有模型调用记录。使用 AI 生成推荐后即可查看用量。'
+    : '当前服务未提供调用记录，请重新打开工具雷达。');
+}
+$('#calls-provider').onchange = $('#calls-status').onchange = filterUsage;
+function acceptModelUsage(runs) {
+  // Polling must not collapse a task being reviewed or reset the user's filters.
+  const valid = Array.isArray(runs) ? runs.filter(r => isRecord(r) && nonempty(r.run_id) &&
+    ['openai','codex'].includes(r.provider) && Array.isArray(r.calls) && r.calls.length && r.calls.every(isRecord)).slice(0,20) : null;
+  if (state.usageRuns !== undefined && JSON.stringify(valid) === JSON.stringify(state.usageRuns)) return;
+  const list = $('#usage-runs');
+  const previous = new Map(Array.from(list.children, node => [node.dataset.id,node]));
+  const focused = document.activeElement?.closest('.usage-run')?.dataset.id;
+  const existing = new Map((state.usageRuns || []).map(run => [run.run_id,run]));
+  const rows = (valid || []).map((run,index) => {
+    const node = previous.get(run.run_id);
+    if (node && JSON.stringify(existing.get(run.run_id)) === JSON.stringify(run)) return node;
+    return usageRow(run, node ? node.open : index === 0);
+  });
+  state.usageRuns = valid;
+  list.replaceChildren(...rows);
+  renderOverview(valid || []);
+  filterUsage();
+  if (focused) rows.find(node => node.dataset.id === focused && !node.hidden)?.querySelector('summary').focus({preventScroll:true});
+}
+
 function recommendationStatus(report) {
   const stats = report.search_stats;
   const errors = Array.isArray(report.errors) ? report.errors : [];
@@ -488,8 +681,8 @@ function recommendationStatus(report) {
   const incomplete = errors.some(e => !['readme_unavailable','ranking_failed'].includes(e?.code))
     || stats?.queries_succeeded < stats?.queries_attempted;
   const notes = [];
-  if (incomplete) notes.push('部分检索未完成，结果可能不全。');
-  if (ranking) notes.push('部分候选未能完成模型评估。');
+  if (incomplete && !stats?.github_limited) notes.push('部分检索未完成，结果可能不全。');
+  if (ranking && !stats?.ranking_fallback) notes.push('部分候选未能完成模型评估。');
   if (skipped) notes.push(skipped + ' 个候选项目的说明无法核实，已跳过。');
   const summary = nonempty(report.summary);
   if (!report.candidates.length && stats?.queries_attempted > 0 && stats.queries_succeeded === 0) {
@@ -507,9 +700,30 @@ function recommendationStatus(report) {
     : stats?.evaluated > 0 ? '已评估 ' + stats.evaluated + ' 个项目，暂无合适的推荐' : '暂无合适的项目';
   return {title, detail:summary || '可以稍后再次生成推荐。', warning:notes.join('')};
 }
+function githubTime(epoch) {
+  if (!Number.isSafeInteger(epoch) || epoch <= 0) return '';
+  const stamp = new Date(epoch * 1000);
+  if (!Number.isFinite(stamp.valueOf())) return '';
+  return stamp.toLocaleTimeString('zh-CN',{hourCycle:'h23',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+}
+function githubRetry(epoch) {
+  const time = githubTime(epoch);
+  if (!time || epoch * 1000 <= Date.now()) return '请稍后刷新额度。';
+  const sameDay = new Date(epoch * 1000).toDateString() === new Date().toDateString();
+  return '请在 ' + (sameDay ? time : date(epoch * 1000)) + ' 后重试。';
+}
+function renderRecommendationBasis(report) {
+  const stats = report?.search_stats;
+  const notes = [];
+  if (stats?.ranking_fallback) notes.push('临时候选仅核实了 README，尚未完成 AI 筛选。');
+  if (stats?.plan_fallback) notes.push('本轮改用本地通用检索词。');
+  if (stats?.github_limited) notes.push('本轮 GitHub 请求受限，结果可能不全。' + githubRetry(stats.github_retry_at));
+  displayMessage('#recommend-fallback',notes.join(''));
+}
 function renderCandidates(){
   const report=state.reports.recommend;
   renderDiscovery(report);
+  renderRecommendationBasis(report);
   const target=$('#candidates');
   const minimum = state.settings.min_stars;
   const original = (report?.candidates || []).filter(c => candidateName(c));
@@ -586,7 +800,7 @@ function normalizeSettings(value) {
   return settings;
 }
 function validModel(id) {
-  return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(id) && !/^sk-/i.test(id);
+  return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(id) && !/^(?:sk-|gh[pousr]_|github_pat_)/i.test(id);
 }
 let apiModels = [], apiRequested = false, catalogRequest = 0, catalogBusy = false;
 function modelStatus(text = '') {
@@ -615,7 +829,7 @@ function fillEfforts(preferred = $('#reasoning-effort').value) {
 }
 function fillModels(api, selected) {
   const select = $(api ? '#api-choice' : '#codex-model');
-  const ids = new Set(api ? apiModels : [defaultModel, ...state.codexModels]);
+  const ids = new Set(api ? apiModels : state.codexModels.length ? state.codexModels : [defaultModel]);
   const option = (id, label = id) => {
     const item = el('option', '', label);
     item.value = id;
@@ -641,6 +855,7 @@ function fillModels(api, selected) {
   select.value = api || ids.has(selected) ? selected : '';
 }
 function resetCatalog() {
+  resetApiTest();
   catalogRequest++;
   catalogBusy = false;
   apiRequested = false;
@@ -706,8 +921,58 @@ function acceptKeyStatus(data) {
   if (state.apiKeySource !== 'saved') state.removeKey = false;
 }
 function clearKeyDraft() {
+  resetApiTest();
   $('#api-key').value = '';
   state.removeKey = false;
+}
+let testRevision = 0, testingApi = false;
+function resetApiTest() {
+  testRevision++;
+  testingApi = false;
+  displayMessage('#api-test-status','');
+  delete $('#api-test-status').dataset.result;
+}
+function updateApiTest() {
+  const button = $('#test-api-connection');
+  const draft = Boolean($('#api-key').value) || state.removeKey;
+  const available = state.connected && state.settingsLoaded && !$('#key-field').hidden &&
+    state.apiKeySource !== 'none' && !draft;
+  if (!available && (testingApi || !$('#api-test-status').hidden)) resetApiTest();
+  button.disabled = !available || testingApi || state.saving || state.settingsDirty || Boolean(snapshotRequest) || catalogBusy;
+  button.setAttribute('aria-busy', String(testingApi));
+  button.textContent = testingApi ? '测试中…' : $('#api-test-status').dataset.result === 'failed' ? '重新测试' : '测试连接';
+  button.title = draft || state.apiKeySource === 'none' ? '请先保存 API Key，再测试连接。'
+    : '读取 OpenAI 模型列表，不发送工作内容，不调用模型。';
+}
+async function testApiConnection() {
+  updateApiTest();
+  if ($('#test-api-connection').disabled) return;
+  const request = ++testRevision;
+  const status = $('#api-test-status');
+  testingApi = true;
+  status.dataset.result = 'testing';
+  displayMessage('#api-test-status','正在验证密钥并读取模型列表，不调用模型…');
+  updateApiTest();
+  try {
+    // The backend uses the saved or environment key. No draft or other credentials cross this boundary.
+    const result = await call('radar_test_connection', {});
+    if (request !== testRevision) return;
+    if (typeof result?.ok !== 'boolean') throw new Error('Unsupported connection test');
+    status.dataset.result = result.ok ? 'ok' : 'failed';
+    const message = diagnosticText(result.message, result.ok ? '已连接 OpenAI API。' : '连接失败，请稍后重试。');
+    const details = requestDetails(result.ok ? {route:result.route, attempts:result.attempts} : result);
+    if (Number.isSafeInteger(result.elapsed_ms) && result.elapsed_ms >= 0) details.push(result.elapsed_ms + ' 毫秒');
+    displayMessage('#api-test-status',[message, details.join(' · ')].filter(Boolean).join(' '));
+  } catch {
+    if (request !== testRevision) return;
+    status.dataset.result = 'failed';
+    displayMessage('#api-test-status','测试未完成，请重试。若本地服务仍是旧版，请更新插件后重新打开工具雷达。');
+  } finally {
+    if (request === testRevision) {
+      testingApi = false;
+      updateApiTest();
+    }
+  }
 }
 function renderKeyField(visible) {
   const field = $('#api-key');
@@ -723,14 +988,151 @@ function renderKeyField(visible) {
   field.placeholder = state.removeKey ? '待移除' : saved ? '留空保留，输入新密钥可替换'
     : state.apiKeySource === 'env' ? '留空使用环境变量' : '输入 sk- 开头的密钥';
 }
-async function encryptKey(value) {
+async function encryptKey(value, purpose) {
   const crypto = window.crypto?.subtle;
   if (!crypto) throw new Error('Web Crypto unavailable');
-  const {jwk} = await call('radar_key_public');
+  const {jwk} = await call('radar_key_public', purpose ? {purpose} : {});
   const key = await crypto.importKey('jwk', jwk, {name:'RSA-OAEP',hash:'SHA-256'}, false, ['encrypt']);
   const encrypted = await crypto.encrypt({name:'RSA-OAEP'}, key, new TextEncoder().encode(value));
   return btoa(String.fromCharCode(...new Uint8Array(encrypted)));
 }
+// Token drafts live in the password input only. Snapshots never fetch remote quota.
+const github = {supported:false, saved:false, remove:false, busy:''};
+const githubAuth = {__proto__:null, token:'Token', gh:'GitHub CLI', anonymous:'匿名访问', unknown:'未确认身份'};
+
+function githubMessage(selector, text, error = false) {
+  displayMessage(selector,text);
+  $(selector).classList.toggle('error',error);
+}
+
+function renderGithubQuota(quota) {
+  const auth = $('#github-auth');
+  const totals = $('#github-meters');
+  const details = [];
+  const rows = [];
+  let message = '';
+  auth.hidden = !quota;
+  auth.textContent = githubAuth[quota?.auth] || githubAuth.unknown;
+  if (quota?.status === 'ok' || quota?.status === 'limited') {
+    for (const [key, label] of [['search','仓库搜索剩余'],['core','普通请求剩余']]) {
+      const row = el('div','');
+      const metric = quota[key];
+      const value = el('dd','');
+      const known = Number.isSafeInteger(metric?.limit) && metric.limit > 0 &&
+        Number.isSafeInteger(metric.remaining) && metric.remaining >= 0 && metric.remaining <= metric.limit;
+      const remaining = known ? countFormat.format(metric.remaining) : '—';
+      const amount = el('span','');
+      amount.append(el('strong','',remaining));
+      if (known) amount.append(document.createTextNode(' / ' + countFormat.format(metric.limit)));
+      value.append(amount);
+      const reset = githubTime(metric?.reset);
+      if (reset) value.append(el('small','',metric.reset*1000 <= Date.now() ? '已过重置时间' : reset + ' 重置'));
+      row.append(el('dt','',label),value);
+      rows.push(row);
+    }
+    if (Number.isSafeInteger(quota.cache_hits) && quota.cache_hits > 0) details.push('缓存命中 ' + quota.cache_hits + ' 次');
+    if (quota.status === 'limited') message = 'GitHub 请求受限。' + githubRetry(quota.retry_at);
+  } else if (quota?.status === 'unauthorized') {
+    message = '认证未通过，请检查 GitHub Token 或 CLI 登录状态。';
+  } else if (quota) {
+    message = '暂时无法查询额度，请检查网络或稍后重试。';
+  } else {
+    message = '还没有额度记录。点击「刷新额度」查询，不调用模型。';
+  }
+  if (typeof quota?.checked_at === 'string' && Number.isFinite(Date.parse(quota.checked_at)))
+    details.push('查询于 ' + date(quota.checked_at));
+  totals.replaceChildren(...rows);
+  totals.hidden = !rows.length;
+  displayMessage('#github-caption',details.join(' · '));
+  githubMessage('#github-message',message,Boolean(quota && message));
+}
+
+function clearGithubDraft() {
+  $('#github-token').value = '';
+  github.remove = false;
+  githubMessage('#github-token-message','');
+}
+
+function acceptGithub(data) {
+  github.supported = typeof data.github_token_saved === 'boolean';
+  $('#github-field').hidden = $('#github-quota').hidden = !github.supported;
+  if (!github.supported) {
+    clearGithubDraft();
+    return;
+  }
+  github.saved = data.github_token_saved;
+  if (!github.saved) github.remove = false;
+  renderGithubQuota(data.github_quota);
+}
+
+function updateGithubControls() {
+  const input = $('#github-token'), save = $('#save-github-token'), remove = $('#remove-github-token');
+  const refresh = $('#refresh-github');
+  const blocked = !github.supported || !state.connected || state.busy || recommendationRunning() ||
+                  state.savingKey || Boolean(github.busy);
+  input.disabled = blocked || github.remove;
+  remove.hidden = !github.saved || Boolean(input.value);
+  remove.disabled = blocked;
+  remove.textContent = github.remove ? '取消移除' : '移除';
+  save.disabled = blocked || Boolean(snapshotRequest) || !(github.remove || input.value.trim());
+  save.textContent = github.busy === 'token' ? '处理中…' : github.remove ? '确认移除' : '保存';
+  $('#github-token-state').textContent = github.remove ? '待移除' : github.saved ? '已在本机保存' : '未保存';
+  input.placeholder = github.saved ? '输入新令牌可替换' : '输入个人访问令牌';
+  refresh.disabled = blocked || Boolean(snapshotRequest);
+  refresh.textContent = github.busy === 'quota' ? '查询中…' : '刷新额度';
+  refresh.setAttribute('aria-busy',String(github.busy === 'quota'));
+}
+
+async function githubAction(action) {
+  const saving = action === 'token';
+  const button = saving ? $('#save-github-token') : $('#refresh-github');
+  if (button.disabled || github.busy) return;
+  const value = saving ? $('#github-token').value.trim() : '';
+  const remove = github.remove;
+  if (saving && !remove && (!/^(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}$/.test(value) || value.length > 318)) {
+    githubMessage('#github-token-message','请填写 ghp_ 或 github_pat_ 开头的 GitHub 个人访问令牌。',true);
+    return;
+  }
+  github.busy = action;
+  updateControls();
+  try {
+    if (saving) {
+      githubMessage('#github-token-message','');
+      const data = remove ? {remove_github_token:true} : {github_token_encrypted:await encryptKey(value,'github')};
+      const reply = await call('radar_github_token',data);
+      if (reply?.github_token_saved !== !remove) throw new Error('No confirmation');
+      clearGithubDraft();
+      acceptGithub(reply);
+      githubMessage('#github-token-message',remove ? '已移除本机令牌。' : '已加密保存，可在「调用记录」中刷新额度。');
+    } else {
+      const reply = await call('radar_github_quota');
+      if (!isRecord(reply?.github_quota) || typeof reply.github_token_saved !== 'boolean') throw new Error('Missing quota');
+      acceptGithub(reply);
+    }
+  } catch {
+    if (!saving) githubMessage('#github-message','查询失败，请检查网络。' +
+      ($('#github-meters').hidden ? '' : '当前显示上次查询的额度。'), true);
+    else githubMessage('#github-token-message',!remove && !window.crypto?.subtle
+      ? '当前窗口不支持加密，令牌未发送。' : '未确认令牌变更，请刷新页面核对。',true);
+  } finally {
+    github.busy = '';
+    updateControls();
+    queueRefresh();
+  }
+}
+
+$('#github-token').oninput = $('#github-token').onchange = () => {
+  githubMessage('#github-token-message','');
+  updateGithubControls();
+};
+$('#remove-github-token').onclick = () => {
+  github.remove = !github.remove;
+  githubMessage('#github-token-message','');
+  updateGithubControls();
+};
+$('#save-github-token').onclick = () => githubAction('token');
+$('#refresh-github').onclick = () => githubAction('quota');
+
 function updateModelFields() {
   const enabled = $('#use-codex-model').checked;
   const api = $('#model-provider').value === 'openai';
@@ -764,7 +1166,7 @@ function renderNextMode() {
   const changedRange = report && lastDays !== settings.work_days;
   const same = label === lastLabel && !missing && !changedRange;
   const last = $('#last-recommend-mode');
-  last.textContent = report ? '上一份推荐：' + lastLabel + (changedRange ? ' · 近 ' + lastDays + ' 天' : '') : '';
+  last.textContent = report ? (report.search_stats?.ranking_fallback ? '上次尝试：' : '上一份推荐：') + lastLabel + (changedRange ? ' · 近 ' + lastDays + ' 天' : '') : '';
   next.textContent = missing ? '请在设置中填写 OpenAI API Key。' : (same ? '上次和下次生成：' : '下次生成：') + label + cost;
   next.hidden = !state.settingsLoaded;
   last.hidden = !report || (state.settingsLoaded && same);
@@ -848,7 +1250,7 @@ $('#retry-interests').onclick = saveInterests;
 function updateControls() {
   updateHistoryControls();
   renderRecommendationRun();
-  const pending = state.busy || state.saving || state.updatingFeedback || Boolean(snapshotRequest);
+  const pending = state.busy || state.saving || state.updatingFeedback || Boolean(snapshotRequest) || Boolean(github.busy);
   $('#refresh').disabled = pending || !embedded;
   $('#retry-interests').disabled = !state.connected || interestSaving;
   $('#retry-settings').disabled = state.saving || !state.connected || !state.settingsLoaded;
@@ -858,8 +1260,9 @@ function updateControls() {
   }
   const saveKey = $('#save-api-key');
   const keyChanged = state.removeKey || Boolean($('#api-key').value.trim());
-  saveKey.disabled = state.saving || !state.connected || !state.settingsLoaded || Boolean(snapshotRequest) || $('#key-field').hidden || !keyChanged;
+  saveKey.disabled = github.busy === 'token' || state.saving || !state.connected || !state.settingsLoaded || Boolean(snapshotRequest) || $('#key-field').hidden || !keyChanged;
   saveKey.textContent = state.savingKey ? '保存中…' : state.removeKey ? '确认移除' : '保存';
+  updateApiTest();
   for (const button of document.querySelectorAll('[data-run]')) {
     button.disabled = pending || recommendationRunning() || !state.connected || !lastRead ||
       (button.dataset.run === 'recommend' && (!state.settingsLoaded || state.settingsDirty || interestDraft.size || missingApiKey()));
@@ -869,6 +1272,7 @@ function updateControls() {
   for (const control of document.querySelectorAll('#settings-form select, #settings-form input, #remove-api-key')) {
     control.disabled = state.savingKey || !state.settingsLoaded || (control.id === 'api-key' && state.removeKey) || Boolean(control.closest('#settings-form [hidden]'));
   }
+  updateGithubControls();
 }
 
 function renderSettings(keepForm = false) {
@@ -887,6 +1291,7 @@ function renderSettings(keepForm = false) {
   }
   updateModelFields();
   renderNextMode();
+  $('#brand-version').textContent = 'v' + state.version;
   $('#version').textContent = '工具雷达 ' + state.version;
   renderSaveStatus();
   updateControls();
@@ -953,11 +1358,14 @@ function acceptSnapshot(data, readRevision = interestRevision) {
   else if (!warnings.some(text => text.includes('设置'))) warnings.push('暂时无法读取设置，刷新页面后再试。');
 
   displayMessage('#data-warnings', [...new Set(warnings)].join(' '));
+  if (!github.busy) acceptGithub(data);
   state.version = data.version || version;
   // Avoid replacing hundreds of list rows on an unchanged background read.
   const changed = !lastRead || dismissedChanged || previousMinimum !== state.settings.min_stars || JSON.stringify(reports) !== JSON.stringify(state.reports);
   state.reports = reports;
   acceptRecommendationRun(data);
+  renderFailures(data.recommendation_failures);
+  acceptModelUsage(data.usage_runs);
   if (changed) render();
   else renderSettings();
   lastRead = Date.now();
@@ -1007,7 +1415,7 @@ app.onclose = () => {
 
 async function call(name, args = {}) {
   if (!state.connected) throw new Error('与 Codex 的连接中断，请刷新页面。');
-  const timeout = name === 'radar_settings' ? 45000 : 15000;
+  const timeout = ['radar_settings','radar_github_quota'].includes(name) ? 45000 : name === 'radar_test_connection' ? 20000 : 15000;
   const response = await app.callServerTool({name, arguments: args}, {timeout});
   return unpack(response);
 }
@@ -1030,7 +1438,7 @@ async function readSnapshot() {
 
 function snapshot() {
   if (snapshotRequest) return snapshotRequest;
-  if (!embedded || state.saving || state.busy || state.updatingFeedback) return Promise.resolve(false);
+  if (!embedded || state.saving || state.busy || state.updatingFeedback || github.busy) return Promise.resolve(false);
   window.clearTimeout(refreshTimer);
   let delay;
   snapshotRequest = readSnapshot().then(async () => {
@@ -1080,14 +1488,15 @@ $('#refresh').onclick = async () => {
 };
 
 async function waitForJob(id, action) {
-  // The backend allows up to 15 minutes for a model-based recommendation.
-  const deadline = Date.now() + 16 * 60000;
+  // Allow a minute beyond the worker deadline; other jobs keep their original budget.
+  const deadline = Date.now() + (action === 'recommend' ? 29 : 16) * 60000;
   for (let attempt = 0; ; attempt++) {
     await new Promise(resolve => setTimeout(resolve, attempt < 5 ? 1500 : 4000));
     while (document.hidden) {
       await new Promise(resolve => document.addEventListener('visibilitychange', resolve, {once: true}));
     }
     const job = await call('radar_job', {job_id: id});
+    if (action === 'recommend' && Array.isArray(job.usage_runs)) acceptModelUsage(job.usage_runs);
     if (job.status === 'completed') return job;
     if (action === 'recommend') {
       if (job.status === 'failed' || job.status === 'partial') return job;
@@ -1104,7 +1513,7 @@ async function waitForJob(id, action) {
 }
 
 async function run(action, query, resume = false) {
-  if (state.busy || recommendationRunning() || state.saving || state.updatingFeedback || snapshotRequest || !state.connected || !lastRead) return;
+  if (state.busy || github.busy || recommendationRunning() || state.saving || state.updatingFeedback || snapshotRequest || !state.connected || !lastRead) return;
   const recommending = action === 'recommend';
   if (recommending && (!state.settingsLoaded || state.settingsDirty || interestDraft.size || missingApiKey())) return;
   const previous = state.recommendationRun;
@@ -1217,6 +1626,7 @@ function flushPending() {
 }
 
 async function saveSettings(withKey = false) {
+  if (withKey && github.busy === 'token') return;
   window.clearTimeout(saveTimer);
   saveTimer = undefined;
   if (!state.settingsLoaded) return;
@@ -1284,10 +1694,11 @@ async function saveSettings(withKey = false) {
   }
 }
 
-window.addEventListener('pagehide', () => { flushPending(); clearKeyDraft(); });
+window.addEventListener('pagehide', () => { flushPending(); clearKeyDraft(); clearGithubDraft(); });
 $('#settings-form').onsubmit = event => { event.preventDefault(); return flushPending(); };
 $('#retry-settings').onclick = () => saveSettings();
 $('#save-api-key').onclick = () => saveSettings(true);
+$('#test-api-connection').onclick = testApiConnection;
 $('#remove-api-key').onclick = () => {
   state.removeKey = !state.removeKey;
   updateModelFields();

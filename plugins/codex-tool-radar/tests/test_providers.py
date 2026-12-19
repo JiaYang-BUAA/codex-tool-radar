@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from radar.model_config import ModelError, MODEL_DEFAULTS
+from radar.model_config import ModelError, MODEL_DEFAULTS, model_options
 from radar.model_recommend import _run_api, recommend_with_codex, PLAN_SCHEMA
 from radar.scheduler import load_settings, save_settings, run_action
 from radar.server import RadarServer
@@ -21,6 +21,9 @@ class CatalogTests(unittest.TestCase):
         self.server = RadarServer(home=self.home)
         self.addCleanup(self.server.close)
         connection = patch('http.client.HTTPSConnection')
+        route = patch('radar.api_transport.proxy_route', return_value=('direct', None))
+        route.start()
+        self.addCleanup(route.stop)
         self.https = connection.start()
         self.addCleanup(connection.stop)
         self.response = self.https.return_value.getresponse.return_value
@@ -69,6 +72,39 @@ class CatalogTests(unittest.TestCase):
             self.catalog('unknown')
         with self.assertRaises(ValueError):
             self.catalog(refresh=1)
+        self.https.assert_not_called()
+
+    def test_new_account_uses_visible_model_and_supported_effort(self):
+        cache = self.home/'models_cache.json'
+        default = MODEL_DEFAULTS['codex_model']
+        rows = [{'visibility':'hide','slug':default},
+                {'visibility':'list','slug':'gpt-5.4','supported_reasoning_levels':[
+                    {'effort':'medium'}, {'effort':'xhigh'}]},
+                {'visibility':'list','slug':'custom-model'}]
+        atomic_json(cache, {'models':rows})
+        snap = self.server.snapshot()
+        self.assertEqual(snap['codex_models'], ['gpt-5.4','custom-model'])
+        expected = {**MODEL_DEFAULTS, 'codex_model':'gpt-5.4', 'reasoning_effort':'medium'}
+        self.assertEqual(model_options({}, self.home), expected)
+        self.assertEqual({k:snap['settings'][k] for k in expected}, expected)
+        self.assertFalse((self.home/'tool-radar/settings.json').exists())
+        # Prefer the original default if present, regardless of catalog order.
+        atomic_json(cache, {'models':rows[1:]+[{'visibility':'list','slug':default}]})
+        self.assertEqual(model_options({}, self.home), MODEL_DEFAULTS)
+        atomic_json(cache, {'models':[]})
+        self.assertEqual(model_options({}, self.home), MODEL_DEFAULTS)
+        self.https.assert_not_called()
+
+    def test_catalog_does_not_replace_saved_or_api_selections(self):
+        atomic_json(self.home/'models_cache.json', {'models':[{'visibility':'list','slug':'other'}]})
+        settings = self.home/'tool-radar/settings.json'
+        for model in (MODEL_DEFAULTS['codex_model'], 'my-custom'):
+            atomic_json(settings, {'codex_model':model, 'reasoning_effort':'medium'})
+            self.assertEqual(load_settings(self.home)['codex_model'], model)
+            self.assertEqual(load_settings(self.home)['reasoning_effort'], 'medium')
+        api = {'model_provider':'openai', 'api_model':'gpt-4.1', 'reasoning_effort':'default'}
+        atomic_json(settings, api)
+        self.assertEqual(model_options(api, self.home), {**MODEL_DEFAULTS, **api})
         self.https.assert_not_called()
 
     def test_capabilities_are_provider_specific_and_refreshable(self):
@@ -161,7 +197,7 @@ class Preferences(unittest.TestCase):
             server = RadarServer(home=self.home)
             self.addCleanup(server.close)
             snap = server.snapshot()
-            self.assertEqual(snap['codex_models'], ['gpt-6.2-sol','other'])
+            self.assertEqual(snap['codex_models'], ['other'])
             self.assertTrue(snap['api_key_configured'])
             self.assertNotIn('sk-fake', json.dumps(snap))
             with patch('radar.scheduler.configure_windows_task', return_value={}):
@@ -185,6 +221,11 @@ class Preferences(unittest.TestCase):
 
 @patch.dict(os.environ, {'TOOL_RADAR_OPENAI_API_KEY':'test-local', 'OPENAI_API_KEY':'test-general'})
 class ApiTests(unittest.TestCase):
+    def setUp(self):
+        route = patch('radar.api_transport.proxy_route', return_value=('direct', None))
+        route.start()
+        self.addCleanup(route.stop)
+
     @patch('http.client.HTTPSConnection')
     def test_openai_structured_answer(self, https):
         http = https.return_value
@@ -194,7 +235,8 @@ class ApiTests(unittest.TestCase):
             {'type':'reasoning'}, {'type':'message','role':'assistant',
             'content':[{'type':'output_text','text':json.dumps({'needs':[]})}]}]})
         self.assertEqual(_run_api('测试',PLAN_SCHEMA,'test-model','high'), {'needs':[]})
-        https.assert_called_once_with('api.openai.com', timeout=240)
+        https.assert_called_once_with('api.openai.com', timeout=6)
+        http.sock.settimeout.assert_called_once_with(240)
         args, kwargs = http.request.call_args
         self.assertEqual(args,('POST','/v1/responses'))
         self.assertEqual('Bearer test-local',kwargs['headers']['Authorization'])
@@ -208,7 +250,11 @@ class ApiTests(unittest.TestCase):
         http.close.assert_called_once()
         _run_api('test', PLAN_SCHEMA, 'gpt-6.3-astra', 'max')
         self.assertEqual({'effort':'max'}, json.loads(http.request.call_args.kwargs['body'])['reasoning'])
+        http.sock.settimeout.assert_called_with(480)
+        _run_api('test', PLAN_SCHEMA, 'gpt-5.4', 'xhigh')
+        http.sock.settimeout.assert_called_with(480)
         _run_api('test', PLAN_SCHEMA, 'gpt-4.1', 'default')
+        http.sock.settimeout.assert_called_with(240)
         self.assertNotIn('reasoning', json.loads(http.request.call_args.kwargs['body']))
 
     @patch('http.client.HTTPSConnection')

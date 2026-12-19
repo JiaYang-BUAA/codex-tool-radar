@@ -131,7 +131,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(result['generic_queries'][0],'document conversion pdf')
             self.assertNotIn('video',str(result['generic_queries']))
             self.assertIn('video',str(recommend(self.home,work_days=9)['generic_queries']))
-        with patch('radar.model_recommend.scan',return_value={}),patch('radar.model_recommend._run_model',return_value={'needs':[]}) as model:
+        with patch('radar.model_recommend.GitHub'), patch('radar.model_recommend.scan',return_value={}),patch('radar.model_recommend._run_model',return_value={'needs':[]}) as model:
             recommend_with_codex(self.home)
             data=json.loads(model.call_args.args[1].split('DATA=')[1])
             self.assertEqual(data['work_titles'],[{'title':'PDF','weight':2},{'title':'research','weight':1}])

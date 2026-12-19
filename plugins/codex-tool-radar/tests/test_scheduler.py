@@ -1,11 +1,13 @@
 from datetime import datetime, timezone, timedelta
+import base64
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from radar.scheduler import save_settings, load_settings, run_action, tick, process_lock, BusyError, atomic_json, read_json
+from radar.scheduler import save_settings, load_settings, run_action, tick, process_lock, BusyError, atomic_json, read_json, configure_windows_task
 
 
 class SchedulerTests(unittest.TestCase):
@@ -24,6 +26,50 @@ class SchedulerTests(unittest.TestCase):
 
     def enable(self):
         return save_settings(self.home,self.root,6,24,configure=lambda *a:{'registered':True})
+
+    def test_fresh_profile_saves_without_a_scheduler_or_shell(self):
+        with patch('radar.scheduler.configure_windows_task', side_effect=AssertionError('unexpected task access')):
+            result = save_settings(self.home, self.root, 0, 0, use_codex_model=False)
+            self.assertIs(result['scheduler']['registered'], False)
+            save_settings(self.home, self.root, 0, 0, work_days=30)
+        self.assertFalse((self.home/'tool-radar/schedule-info.json').exists())
+        settings = load_settings(self.home)
+        self.assertFalse(settings['use_codex_model'])
+        self.assertEqual(30, settings['work_days'])
+
+    def test_existing_task_is_reconciled_even_with_intervals_off(self):
+        atomic_json(self.home/'tool-radar/schedule-info.json', {'registered': True})
+        with patch('radar.scheduler.configure_windows_task', return_value={'registered': False}) as configure:
+            save_settings(self.home, self.root, 0, 0)
+            configure.assert_called_once_with(self.home, self.root, False)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows Task Scheduler')
+    def test_builtin_shell_fallback_preserves_paths_without_running_tasks(self):
+        builtin = self.root/'System32/WindowsPowerShell/v1.0/powershell.exe'
+        builtin.parent.mkdir(parents=True)
+        builtin.touch()
+        root = self.root/"雷达 O'Brien’s $插件"
+        home = self.home/'用户 甲'
+        (self.root/'pythonw.exe').touch()
+        def capture(command, *, env, **kwargs):
+            self.assertEqual(str(builtin), command[0])
+            self.assertNotIn('OPENAI_API_KEY', env)
+            self.assertEqual('-EncodedCommand', command[-2])
+            script = base64.b64decode(command[-1]).decode('utf-16le')
+            self.assertNotIn(str(root), script)
+            self.calls.append((script, env))
+            return subprocess.CompletedProcess(command, 0)
+        with patch('shutil.which', return_value=None), \
+             patch('radar.scheduler.sys.executable', str(self.root/'python.exe')), \
+             patch.dict(os.environ, {'SystemRoot': str(self.root), 'OPENAI_API_KEY': 'test-only'}):
+            configure_windows_task(home, root, True, runner=capture)
+            configure_windows_task(home, root, False, runner=capture)
+        (start, args), (stop, disabled) = self.calls
+        self.assertIn('Register-ScheduledTask', start)
+        self.assertIn('Unregister-ScheduledTask', stop)
+        self.assertEqual(args['RADAR_TASK_NAME'], disabled['RADAR_TASK_NAME'])
+        self.assertEqual(str(root), args['RADAR_TASK_CWD'])
+        self.assertEqual(f'"{root / "scripts/radar.py"}" --home "{home}" schedule-tick', args['RADAR_TASK_ARGS'])
 
     def test_configuration_validation_and_failure_preserves_state(self):
         self.enable()
@@ -203,7 +249,7 @@ class SchedulerTests(unittest.TestCase):
             return {'registered':active}
         save_settings(self.home,self.root,0,0,configure=configure,use_codex_model=True)
         self.assertTrue(load_settings(self.home)['use_codex_model'])
-        self.assertEqual([False],enabled)  # Model enabled does not enable a background schedule.
+        self.assertEqual([],enabled)  # Model enabled does not touch the task scheduler.
         save_settings(self.home,self.root,0,0,configure=configure)
         self.assertTrue(load_settings(self.home)['use_codex_model'])
         with self.assertRaises(ValueError):
@@ -220,7 +266,8 @@ class SchedulerTests(unittest.TestCase):
             raise subprocess.TimeoutExpired(command,kwargs['timeout'])
         with self.assertRaises(RuntimeError):
             run_action(self.home,self.root,'recommend',runner=timeout)
-        self.assertGreaterEqual(budgets[0],900)
+        self.assertGreaterEqual(budgets[0], 3 * 480 + 120 + 65 + 30)
+        self.assertLess(budgets[0], 30 * 60)
         self.assertEqual(old,json.loads((self.home/'tool-radar/reports/recommend.json').read_text(encoding='utf-8')))
 
     def test_recommendation_count_default_preservation_and_validation(self):

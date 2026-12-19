@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN" data-type="software"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="page-type" content="software"><meta name="site-kind" content="software"><meta name="description" content="根据近期工作发现 GitHub 工具，追踪常用 Skill 与更新。"><title>工具雷达</title><style>/*STYLE*/</style></head>
 <body><a class="skip" href="#workspace">跳到工作台</a><main class="shell">
-<header class="masthead"><div class="brand"><span class="brand-mark" aria-hidden="true"><!--RADAR_ICON--></span><div><h1>工具雷达</h1><span class="connection" id="connection"><i></i><span id="connection-label">正在连接</span></span></div></div><div class="header-actions"><nav class="navigation" aria-label="页面"><button class="nav-button active" data-tab="workspace" aria-pressed="true">工作台</button><button class="nav-button" data-tab="history" aria-pressed="false">推荐历史</button><button class="nav-button" data-tab="settings" aria-pressed="false">设置</button></nav><button id="refresh" type="button" class="icon-button page-refresh" title="重新读取并显示最新结果"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M5 8a8 8 0 0 1 13-3l2 3M4 16l2 3a8 8 0 0 0 13-3"/></svg><span>刷新页面</span></button></div></header>
+<header class="masthead"><div class="brand"><span class="brand-mark" aria-hidden="true"><!--RADAR_ICON--></span><div><div class="brand-title"><h1>工具雷达</h1><small id="brand-version"></small></div><span class="connection" id="connection"><i></i><span id="connection-label">正在连接</span></span></div></div><div class="header-actions"><nav class="navigation" aria-label="页面"><button class="nav-button active" data-tab="workspace" aria-pressed="true">工作台</button><button class="nav-button" data-tab="history" aria-pressed="false">推荐历史</button><button class="nav-button" data-tab="calls" aria-pressed="false">调用记录</button><button class="nav-button" data-tab="settings" aria-pressed="false">设置</button></nav><button id="refresh" type="button" class="icon-button page-refresh" title="重新读取并显示最新结果"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M5 8a8 8 0 0 1 13-3l2 3M4 16l2 3a8 8 0 0 0 13-3"/></svg><span>刷新页面</span></button></div></header>
 
 <div id="connection-error" class="notice error" role="alert" hidden></div>
 <div id="data-warnings" class="notice" role="status" hidden></div>
@@ -23,6 +23,7 @@
   </div>
   <button type="button" id="resume-recommend" class="primary" hidden disabled></button>
 </div>
+<p id="recommend-fallback" role="status" hidden></p>
 <div id="install-tools" hidden>
   <div class="install-actions">
     <label><input id="select-all" type="checkbox">全选</label>
@@ -63,6 +64,56 @@
       <button id="history-next" type="button" class="secondary">下一页</button>
     </div>
   </div>
+</section>
+<section data-panel="calls" id="calls" hidden aria-labelledby="calls-heading">
+  <div class="calls-heading">
+    <h2 id="calls-heading">调用记录</h2>
+    <span id="calls-scope"></span>
+  </div>
+  <dl id="calls-overview" aria-live="polite" hidden></dl>
+  <section id="github-quota" aria-labelledby="github-heading" hidden>
+    <header class="calls-toolbar">
+      <div class="github-title">
+        <h3 id="github-heading">GitHub API</h3>
+        <span id="github-auth" class="usage-state" hidden></span>
+      </div>
+      <button id="refresh-github" class="secondary small-button" type="button" title="仅查询 GitHub 额度，不调用模型" disabled>刷新额度</button>
+    </header>
+    <dl id="github-meters" hidden></dl>
+    <div id="github-caption" hidden></div>
+    <p id="github-message" role="status" hidden></p>
+  </section>
+  <details id="recommend-failures" hidden>
+    <summary><span class="failure-title"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4v-.5"/></svg>近期失败记录</span><span id="failure-count"></span><span class="calls-chevron"></span></summary>
+    <ol id="failure-list"></ol>
+  </details>
+  <section class="calls-ledger" aria-labelledby="ledger-heading">
+    <header class="calls-toolbar">
+      <h3 id="ledger-heading">推荐任务</h3>
+      <div class="calls-filters" hidden>
+        <select id="calls-provider" aria-label="按额度来源筛选">
+          <option value="all">全部来源</option>
+          <option value="openai">OpenAI API</option>
+          <option value="codex">Codex 账号</option>
+        </select>
+        <select id="calls-status" aria-label="按任务状态筛选">
+          <option value="all">全部状态</option>
+          <option value="running">进行中</option>
+          <option value="completed">已完成</option>
+          <option value="failed">失败</option>
+          <option value="interrupted">已中断</option>
+        </select>
+      </div>
+    </header>
+    <p id="usage-empty" role="status">正在读取本地记录…</p>
+    <div id="model-usage" hidden>
+      <div class="usage-columns" aria-hidden="true">
+        <span>开始时间</span><span>模型与来源</span><span>任务状态</span><span>调用次数</span><span>Token</span><span>预估费用</span><span></span>
+      </div>
+      <div id="usage-runs"></div>
+    </div>
+  </section>
+  <p id="usage-note" hidden></p>
 </section>
 <section data-panel="settings" hidden aria-labelledby="settings-heading"><div class="settings-heading"><h2 id="settings-heading">运行设置</h2><div class="settings-actions"><span id="settings-status" role="status">尚未读取设置</span><button id="retry-settings" type="button" class="text-button" hidden>重试</button></div></div><form id="settings-form" class="settings-form">
 <div class="setting-row model-setting">
@@ -111,9 +162,24 @@
     <div class="key-entry">
       <input type="password" id="api-key" placeholder="输入 sk- 开头的密钥" aria-describedby="api-info" autocomplete="new-password" spellcheck="false" autocapitalize="none" disabled>
       <button id="save-api-key" type="button" class="primary" title="保存 API Key" disabled>保存</button>
+      <button id="test-api-connection" type="button" class="secondary" aria-describedby="api-test-status" title="读取 OpenAI 模型列表，不发送工作内容，不调用模型" disabled>测试连接</button>
     </div>
+    <p id="api-test-status" role="status" aria-atomic="true" hidden></p>
   </div>
   <p id="model-data">模型会收到近期对话标题、工作主题、工具使用统计、已安装工具名称和候选项目说明。GitHub 搜索只发送通用关键词。刷新页面和检查更新不调用模型。</p>
+</div>
+<div id="github-field" hidden>
+  <div class="key-header">
+    <label for="github-token">GitHub Token（可选）</label>
+    <span id="github-token-state"></span>
+    <button id="remove-github-token" type="button" class="text-button" hidden>移除</button>
+  </div>
+  <div class="key-entry">
+    <input id="github-token" type="password" placeholder="输入个人访问令牌" aria-describedby="github-token-help github-token-state" autocomplete="new-password" spellcheck="false" autocapitalize="none" disabled>
+    <button id="save-github-token" type="button" class="primary" disabled>保存</button>
+  </div>
+  <p id="github-token-help">留空可用环境变量、GitHub CLI 登录或匿名访问。保存的令牌优先使用，仅需读取公开仓库。</p>
+  <p id="github-token-message" role="status" hidden></p>
 </div>
 <div class="setting-row">
   <div>
@@ -156,5 +222,5 @@
   </div>
   <div class="count-control"><input type="number" id="min-stars" name="min_stars" min="0" max="9007199254740991" step="1" value="0" required inputmode="numeric" aria-describedby="min-stars-help"><span>★</span></div>
 </div>
-<div class="setting-row"><div><label for="recommend-hours">工具推荐</label><p>结合近期工作和长期方向，定期查找热门新项目及已有工具的增强方案。</p></div><select id="recommend-hours" name="recommend_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div><div class="setting-row"><div><label for="updates-hours">更新检查</label><p>检查已有工具是否有更新，不执行安装或升级。</p></div><select id="updates-hours" name="updates_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div></form><details class="settings-note"><summary>后台运行方式</summary><p>后台任务每 15 分钟判断是否到达所选周期。Windows 已登录、电脑清醒且有网络时即可运行，关闭 Codex 也会继续检查。电脑休眠或离线期间可能延后。</p><p>关闭周期不会中断已经开始的检查。每次运行只记录本地结果，不自动安装、升级或发布内容。</p></details><div class="settings-footer"><span id="version">工具雷达 0.9.2</span><span>本地运行</span></div></section>
+<div class="setting-row"><div><label for="recommend-hours">工具推荐</label><p>结合近期工作和长期方向，定期查找热门新项目及已有工具的增强方案。</p></div><select id="recommend-hours" name="recommend_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div><div class="setting-row"><div><label for="updates-hours">更新检查</label><p>检查已有工具是否有更新，不执行安装或升级。</p></div><select id="updates-hours" name="updates_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div></form><details class="settings-note"><summary>后台运行方式</summary><p>后台任务每 15 分钟判断是否到达所选周期。Windows 已登录、电脑清醒且有网络时即可运行，关闭 Codex 也会继续检查。电脑休眠或离线期间可能延后。</p><p>关闭周期不会中断已经开始的检查。每次运行只记录本地结果，不自动安装、升级或发布内容。</p></details><div class="settings-footer"><span id="version">工具雷达 0.10.3</span><span>本地运行</span></div></section>
 </main><script type="module">/*SCRIPT*/</script></body></html>

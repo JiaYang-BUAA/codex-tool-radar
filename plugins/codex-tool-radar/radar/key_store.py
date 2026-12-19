@@ -3,8 +3,22 @@ import base64
 import ctypes as c
 from ctypes import byref, c_void_p, c_ulong, c_wchar_p
 import os
+from pathlib import Path
 import re
 import struct
+
+from .state import _replace
+
+
+_PATTERNS = {
+    'openai': rb'sk-[!-~]{1,315}',
+    'github': rb'(?:ghp_|github_pat_)[a-zA-Z0-9_]{20,}',
+}
+
+
+def _validate(value, purpose):
+    if len(value) > 318 or not re.fullmatch(_PATTERNS[purpose], value):
+        raise ValueError('Invalid credential')
 
 
 def _checked(status):
@@ -45,7 +59,7 @@ class Exchange:
             raise ValueError('Invalid public key')
         return {'kty': 'RSA', 'n': _b64url(data[24+exp:size.value]), 'e': _b64url(data[24:24+exp])}
 
-    def seal(self, ciphertext):
+    def seal(self, ciphertext, *, purpose='openai'):
         if not isinstance(ciphertext, str) or len(ciphertext) != 512:
             raise ValueError('Invalid key envelope')
         encrypted = base64.b64decode(ciphertext, validate=True)
@@ -57,8 +71,7 @@ class Exchange:
             oaep = _Oaep('SHA256', None, 0)
             _checked(self.crypto.BCryptDecrypt(self.key, encrypted, len(encrypted), byref(oaep),
                                                None, 0, buf, len(buf), byref(size), 4))
-            if not re.fullmatch(rb'sk-[!-~]{1,315}', buf[:size.value]):
-                raise ValueError('Invalid API key')
+            _validate(buf[:size.value], purpose)
             return _dpapi(buf, size.value, protect=True)
         finally:
             c.memset(buf, 0, len(buf))
@@ -92,10 +105,32 @@ def _dpapi(buf, length, *, protect):
         c.WinDLL('kernel32.dll').LocalFree(c_void_p(dst.data))
 
 
-def unseal(data):
+def unseal(data, *, purpose='openai'):
     if not 0 < len(data) <= 4096:
         raise ValueError('Invalid saved key')
     value = _dpapi(c.create_string_buffer(data), len(data), protect=False)
-    if not re.fullmatch(rb'sk-[!-~]{1,315}', value):
-        raise ValueError('Invalid saved key')
+    _validate(value, purpose)
     return value.decode('ascii')
+
+
+def github_token_path(home):
+    return Path(home)/'tool-radar'/'github-token.dpapi'
+
+
+def get_github_token(home):
+    """A damaged credential must not silently switch the user's GitHub identity."""
+    try:
+        with github_token_path(home).open('rb') as stream:
+            data = stream.read(4097)
+    except FileNotFoundError:
+        return None
+    return unseal(data, purpose='github')
+
+
+def save_github_token(home, sealed):
+    path = github_token_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if sealed is None:
+        path.unlink(missing_ok=True)
+    else:
+        _replace(path, sealed)

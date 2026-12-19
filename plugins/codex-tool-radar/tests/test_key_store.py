@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from radar.model_config import api_key, key_path, ModelError
+from radar.key_store import github_token_path, get_github_token
 from radar.server import RadarServer
 from radar.state import atomic_json
 
@@ -32,8 +33,8 @@ class KeyTests(unittest.TestCase):
     def call(self, name, **args):
         return self.server.dispatch('tools/call', {'name':name, 'arguments':args})['structuredContent']
 
-    def encrypt(self, value):
-        jwk = self.call('radar_key_public')['jwk']
+    def encrypt(self, value, **args):
+        jwk = self.call('radar_key_public', **args)['jwk']
         self.assertEqual(set(jwk), {'e','n','kty'})
         script = """
           const {jwk,value}=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
@@ -46,6 +47,60 @@ class KeyTests(unittest.TestCase):
         """
         return subprocess.check_output(['node','-e',script], text=True,timeout=15,
                                        input=json.dumps(dict(jwk=jwk,value=value)))
+
+    def test_github_enrollment_isolated_and_single_use(self):
+        token = 'github_pat_' + os.urandom(35).hex()
+        openai = 'sk-test-' + os.urandom(20).hex()
+        self.assertIsNone(get_github_token(self.home))
+        self.assertFalse(self.server.snapshot()['github_token_saved'])
+        quota = self.home/'tool-radar/github-quota.json'
+        atomic_json(quota, {'auth':'anonymous'})
+        payload = self.encrypt(token, purpose='github')
+        other = self.encrypt(openai)
+        self.assertEqual(self.call('radar_github_token', github_token_encrypted=payload),
+                         {'github_token_saved':True, 'github_quota':None})
+        self.assertFalse(quota.exists())
+        self.assertFalse(quota.with_name(quota.name + '.bak').exists())
+        self.assertEqual(get_github_token(self.home),token)
+        self.assertFalse(key_path(self.home).exists())
+        with self.assertRaises(ValueError):
+            self.call('radar_github_token', github_token_encrypted=payload)
+        self.call('radar_settings', **self.settings, api_key_encrypted=other)
+        self.assertEqual(api_key(self.home), openai)
+        snapshot = self.server.snapshot()
+        self.assertTrue(snapshot['github_token_saved'])
+        self.assertEqual(snapshot['api_key_source'], 'saved')
+        for secret in (token, openai, payload, other):
+            self.assertNotIn(secret, json.dumps(snapshot))
+            for file in self.home.rglob('*'):
+                if file.is_file():
+                    self.assertNotIn(secret.encode(), file.read_bytes())
+        replacement = 'ghp_' + os.urandom(18).hex()
+        self.call('radar_github_token',github_token_encrypted=self.encrypt(replacement, purpose='github'))
+        self.assertEqual(get_github_token(self.home),replacement)
+        self.assertFalse(self.call('radar_github_token',remove_github_token=True)['github_token_saved'])
+        self.assertIsNone(get_github_token(self.home))
+        self.assertEqual(api_key(self.home), openai)
+
+    def test_github_rejects_wrong_envelope_wrong_type_and_corrupt_data(self):
+        token = 'ghp_' + os.urandom(18).hex()
+        other = self.encrypt(token)
+        with self.assertRaises(ValueError):
+            self.call('radar_github_token', github_token_encrypted=other)
+        with self.assertRaises(ValueError):
+            self.call('radar_settings', **self.settings, api_key_encrypted=other)
+        for bad in ('sk-test-not-a-github-token', 'ghp_very-short', token+' '):
+            with self.assertRaises(ValueError):
+                self.call('radar_github_token',github_token_encrypted=self.encrypt(bad, purpose='github'))
+        self.assertFalse(github_token_path(self.home).exists())
+        self.assertFalse(key_path(self.home).exists())
+        path = github_token_path(self.home)
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'broken')
+        with self.assertRaises((ValueError, OSError)):
+            get_github_token(self.home)
+        with patch('radar.key_store._dpapi', side_effect=AssertionError('Snapshot must not unseal')):
+            self.assertTrue(self.server.snapshot()['github_token_saved'])
 
     def test_save_read_replace_delete_and_no_plaintext(self):
         key = 'sk-test-' + os.urandom(20).hex()

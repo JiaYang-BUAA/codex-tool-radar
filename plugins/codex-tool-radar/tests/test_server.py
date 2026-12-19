@@ -119,6 +119,66 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn('private', str(result['warnings']))
         self.assertEqual(result['settings']['work_days'], 7)
 
+    def test_github_quota_uses_safe_cached_fields_and_refresh_is_explicit(self):
+        resource = 'ui://tool-radar/0.9.7/app.html'
+        self.assertEqual(self.call('resources/read', {'uri':resource})['result']['contents'][0]['uri'],resource)
+        specs = {tool['name']:tool for tool in self.call('tools/list')['result']['tools']}
+        for name in ('radar_github_quota','radar_github_token'):
+            self.assertEqual(specs[name]['_meta']['ui']['visibility'], ['app'])
+        self.assertTrue(specs['radar_github_quota']['annotations']['openWorldHint'])
+        self.assertFalse(specs['radar_github_token']['annotations']['readOnlyHint'])
+        clean = {'auth':'gh', 'status':'limited', 'checked_at':'2026-12-19T07:00:00+00:00',
+                 'core':{'limit':5000, 'remaining':4984, 'reset':1797668400},
+                 'search':{'limit':30, 'remaining':0, 'reset':1797664260},
+                 'retry_at':1797664260, 'cache_hits':5}
+        dirty = dict(clean, token='private-token', core=dict(clean['core'], request='private-header'))
+        path = self.server.report_dir.parent/'github-quota.json'
+        with patch('radar.github.GitHub') as client:
+            self.assertIsNone(self.server.snapshot()['github_quota'])
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text(json.dumps(dirty),encoding='utf-8')
+            self.assertEqual(self.server.snapshot()['github_quota'],clean)
+            path.write_bytes(b'bad data')
+            self.assertIsNone(self.server.snapshot()['github_quota'])
+            client.assert_not_called()
+            client.return_value.preflight.return_value = dirty
+            result = self.call('tools/call', {'name':'radar_github_quota'})['result']['structuredContent']
+            self.assertEqual(result,{'github_token_saved':False,'github_quota':clean})
+            client.return_value.configure.assert_called_once_with(self.server.home)
+            client.return_value.preflight.side_effect = OSError('private-token')
+            result = self.call('tools/call', {'name':'radar_github_quota'})['result']['structuredContent']
+            self.assertEqual(result['github_quota']['status'],'unavailable')
+            self.assertNotIn('private',str(result))
+
+    def test_github_secret_rejects_plaintext_and_conflicting_actions(self):
+        for args in ({}, {'remove_github_token':False}, {'remove_github_token':1}, {'token':'private-secret'},
+                     {'github_token_encrypted':'private-secret'}, {'remove_github_token':True,'github_token_encrypted':'x'*512}):
+            result = self.call('tools/call', {'name':'radar_github_token','arguments':args})
+            self.assertIn('error',result)
+            self.assertNotIn('private',str(result))
+        self.assertIn('error',self.call('tools/call',{'name':'radar_key_public','arguments':{'purpose':'invalid'}}))
+        self.assertIn('error',self.call('tools/call',{'name':'radar_github_quota','arguments':{'token':'x'}}))
+
+    def test_only_latest_partial_attempt_can_show_a_validated_preview(self):
+        folder = self.server.report_dir
+        folder.mkdir(parents=True)
+        success = {'candidates':[{'full_name':'demo/success'}]}
+        run = {'run_id':'a'*32, 'status':'partial', 'ranking_preview':True}
+        candidate = {'full_name':'demo/preview','ranking_fallback':True}
+        preview = {'preview_id':run['run_id'],'search_stats':{'ranking_fallback':True,'plan_skipped':2},
+                   'candidates':[candidate]}
+        (folder/'recommend.json').write_text(json.dumps(success),encoding='utf8')
+        (folder.parent/'schedule-runs.json').write_text(json.dumps({'recommend':run}),encoding='utf8')
+        path = folder/'ranking-preview.json'
+        for invalid in ('bad data', json.dumps(dict(preview,preview_id='b'*32)),
+                        json.dumps(dict(preview,candidates=[])),json.dumps(dict(preview,search_stats={}))):
+            path.write_text(invalid,encoding='utf8')
+            self.assertEqual(self.server.snapshot()['reports']['recommend'],success)
+        path.write_text(json.dumps(preview),encoding='utf8')
+        report = self.server.snapshot()['reports']['recommend']
+        self.assertEqual(report, {'search_stats':preview['search_stats'],'candidates':[candidate]})
+        self.assertEqual(json.loads((folder/'recommend.json').read_text()),success)
+
     def test_discovery_panel_keeps_decisions_without_bulk_inputs(self):
         record = {'repo':'org/project','channels':['recent','tools'],'stage':'selected','reason':'适合当前工作'}
         card = {'full_name':'org/project','discovery_channels':['recent','tools'],'project_name':'project'}
@@ -154,6 +214,8 @@ class ServerTests(unittest.TestCase):
             self.assertIn('error',self.call('resources/read',params))
         self.assertIn('error',self.call('tools/call',{'name':'radar_run','arguments':{'action':'inventory','path':'private'}}))
         self.assertIn('error',self.call('tools/call',{'name':'radar_run','arguments':{'action':'discover','query':'https://secret'}}))
+        for query in ('github_pat_private','GHp_PRIVATE','SK-private','user github_pat_private'):
+            self.assertIn('error',self.call('tools/call',{'name':'radar_run','arguments':{'action':'discover','query':query}}))
         self.assertIn('error',self.call('tools/call',{'name':'radar_run','arguments':{'action':'delete'}}))
 
     def test_persistent_results_and_fixed_command(self):

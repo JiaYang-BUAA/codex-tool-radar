@@ -82,6 +82,8 @@ class Attempts(unittest.TestCase):
         return {'content':base64.b64encode(b'private-readme-text '*10).decode()}
 
     def model(self, prompt, schema, model, effort, **kw):
+        kw['usage'].start()
+        kw['usage'].capture({'usage':{'input_tokens':100, 'cached_input_tokens':0, 'output_tokens':3}})
         self.assertEqual((model,effort),('gpt-6.3-astra','max'))
         run = self.current()
         self.stages.append(run['stage'])
@@ -103,6 +105,20 @@ class Attempts(unittest.TestCase):
         self.assertEqual(code,caught.exception.code)
         return self.current()
 
+    def preview(self, code, token=None):
+        result = self.execute(token)
+        self.assertEqual(code,result['partial_error'])
+        self.assertTrue(result['search_stats']['ranking_fallback'])
+        self.assertTrue(result['candidates'])
+        self.assertNotIn('readme_excerpt', json.dumps(result))
+        self.assertNotIn('private-planning-detail', json.dumps(result))
+        snapshot = self.server.snapshot()
+        self.assertTrue(snapshot['reports']['recommend']['search_stats']['ranking_fallback'])
+        self.assertEqual(self.old,read_json(self.report,{}))
+        self.assertNotIn('org/test',rec_history.history(self.state))
+        self.assertEqual(snapshot['recommendation_run']['status'],'partial')
+        return snapshot['recommendation_run']
+
     def test_resume_after_search_then_rank_then_success_without_repaying_completed_steps(self):
         self.answers = [plan(),ModelError('api_timeout'),selected('test')]
         self.searches = [None,['test']]
@@ -110,7 +126,7 @@ class Attempts(unittest.TestCase):
         self.assertEqual('search',run['resume_stage'])
         self.assertEqual(self.old,read_json(self.report,{}))
         first = run['resume_id']
-        run = self.failure('api_timeout',first)
+        run = self.preview('api_timeout',first)
         self.assertEqual('ranking',run['resume_stage'])
         self.assertEqual(MESSAGES['api_timeout'],run['error'])
         self.assertEqual(self.old,read_json(self.report,{}))
@@ -127,21 +143,45 @@ class Attempts(unittest.TestCase):
         self.assertFalse(self.current()['can_resume'])
         self.assertEqual({},read_json(self.state/retry.CHECKPOINT,None))
         self.assertEqual(['plan','rank','rank'],self.fake_hosts)
+        usage_runs = self.server.snapshot()['usage_runs']
+        self.assertEqual([[c['stage'] for c in r['calls']] for r in usage_runs],
+                         [['ranking'], ['ranking'], ['planning']])
+        self.assertEqual([r['status'] for r in usage_runs], ['completed','failed','failed'])
         self.assertEqual(3,len(self.github_calls))
         self.assertEqual(['planning','search','search','ranking','ranking'],self.stages)
         self.failure('resume_invalid',run['resume_id'])
         self.assertEqual(3,len(self.commands))
 
+    def test_cached_repository_count_survives_ranking_resume(self):
+        self.answers = [plan(), ModelError('api_network'), selected('test')]
+        self.searches = [['test']]
+        with patch('radar.model_recommend.GitHub') as client:
+            github = client.return_value
+            github.get.side_effect = self.get
+            github.quota_status.return_value = {'cache_hits':1}
+            token = self.preview('api_network')['resume_id']
+            self.assertEqual(1, self.server.snapshot()['reports']['recommend']['search_stats']['github_cache_hits'])
+            github.quota_status.return_value = {'cache_hits':0}
+            report = self.execute(token)
+            self.assertEqual(1, report['search_stats']['github_cache_hits'])
+            self.assertEqual(['plan','rank','rank'], self.fake_hosts)
+            self.assertEqual(2, len(self.github_calls))
+
     def test_partial_result_survives_extra_ranking_and_counts_once(self):
         settings = load_settings(self.home)
         settings.update(recommendation_count=2,repeat_days=-1)
         atomic_json(self.state/'settings.json',settings)
-        self.answers = [plan(True),selected('first'),ModelError('api_server'),selected('third')]
+        error = ModelError('api_server')
+        error.network = {'route':'system','phase':'http','attempts':1}
+        self.answers = [plan(True),selected('first'),error,selected('third')]
         self.searches = [['first','second'],['third']]
         result = self.execute()
         self.assertEqual('org/first',result['candidates'][0]['full_name'])
         run = self.current()
         self.assertEqual(('partial','extra_ranking','ranking'),(run['status'],run['stage'],run['resume_stage']))
+        failure = self.server.snapshot()['recommendation_failures'][0]
+        self.assertEqual({k:failure[k] for k in error.network}, error.network)
+        self.assertNotIn('partial_network',read_json(self.report,{}))
         result = self.execute(run['resume_id'])
         self.assertEqual(['org/first','org/third'],[c['full_name'] for c in result['candidates']])
         self.assertNotIn('partial_error',result)
@@ -162,6 +202,93 @@ class Attempts(unittest.TestCase):
         self.assertEqual(['org/first','org/third'],[c['full_name'] for c in result['candidates']])
         self.assertEqual(['plan','rank','rank'],self.fake_hosts)
 
+    def test_interrupted_before_query_assembly_keeps_validated_plan(self):
+        self.answers = [plan(), selected('test')]
+        self.searches = [['test']]
+        with patch('radar.model_recommend.channels',side_effect=subprocess.TimeoutExpired('worker', 900)):
+            run = self.failure('run_timeout')
+        self.assertEqual(('search','search'), (run['stage'],run['resume_stage']))
+        self.assertEqual([], self.github_calls)
+        self.assertEqual('org/test',self.execute(run['resume_id'])['candidates'][0]['full_name'])
+        self.assertEqual(['plan','rank'], self.fake_hosts)
+
+    def test_discard_only_unsafe_terms_before_search_and_checkpoint(self):
+        for term in ('https://private.test', 'sk-test123', 'C:/Users/name', 'secret token', 'owner/repo', 'OCR'):
+            with self.subTest(term=term):
+                invalid = plan()
+                invalid['needs'][0]['broad_query'] = term
+                self.answers = [invalid,selected('test')]
+                self.searches = [None,['test']]
+                run = self.failure('github_search')
+                self.assertEqual('search',run['resume_stage'])
+                entry = retry._load(self.state,load_settings(self.home),run['resume_id'])
+                self.assertNotIn(term,json.dumps(entry))
+                result = self.execute(run['resume_id'])
+                self.assertEqual(1,result['search_stats']['plan_skipped'])
+                self.assertEqual(['plan','rank'],self.fake_hosts[-2:])
+                self.assertTrue(all(term not in path for path in self.github_calls))
+                atomic_json(self.state/'settings.json',load_settings(self.home)|{'repeat_days':0})
+
+    def test_no_valid_term_uses_only_local_constants(self):
+        self.answers = [{'needs':[{'query':'sk-test123','pain_point':'private input'}]}, selected('test')]
+        self.searches = [['test'],[]]
+        result = self.execute()
+        self.assertTrue(result['search_stats']['plan_fallback'])
+        self.assertEqual(['workflow automation','developer productivity'], result['generic_queries'])
+        self.assertNotIn('sk-test123',str(self.github_calls))
+        self.assertEqual(['plan','rank'],self.fake_hosts)
+
+    def test_preflight_does_not_spend_or_clear_an_unrelated_success(self):
+        for status,code in [('unauthorized','github_auth'), ('unavailable','github_preflight'),
+                            ('limited','github_rate_limit')]:
+            with self.subTest(status=status), patch('radar.model_recommend.GitHub') as client:
+                client.return_value.preflight.return_value = {'status':status}
+                client.return_value.wait_for_quota.side_effect = GitHubError('limited','github_rate_limit')
+                self.assertFalse(self.failure(code)['can_resume'])
+                self.assertEqual([],self.fake_hosts)
+                self.assertEqual(self.old,read_json(self.report,{}))
+
+    def test_interrupted_handoff_can_resume_same_step_but_never_reoffer_finished_rank(self):
+        self.answers = [plan(),ModelError('api_timeout'),selected('test')]
+        self.searches = [['test']]
+        token = self.preview('api_timeout')['resume_id']
+        with patch.object(retry.Attempt,'save',side_effect=subprocess.TimeoutExpired('worker', 900)):
+            run = self.failure('run_timeout',token)
+        self.assertEqual(('ranking',token),(run['resume_stage'],run['resume_id']))
+        self.assertEqual(['plan','rank'],self.fake_hosts)
+        ledger = read_json(self.state/'schedule-runs.json',{})['recommend']
+        for stage in ('extra_search', 'extra_ranking', 'saving'):
+            self.assertFalse(retry.status(self.state,dict(ledger,stage=stage),load_settings(self.home))['can_resume'])
+        self.execute(run['resume_id'])
+        self.assertEqual(['plan','rank','rank'],self.fake_hosts)
+        self.assertEqual(2,len(self.github_calls))
+
+    def test_only_valid_alternate_can_recover_search_without_replanning(self):
+        self.answers = [{'needs':[dict(query='PDF', broad_query='OCR',
+                                      alternate_query='document analysis', pain_point='reports')]},
+                        selected('test')]
+        self.searches = [None,['test']]
+        run = self.failure('github_search')
+        result = self.execute(run['resume_id'])
+        self.assertEqual(['document analysis'],result['generic_queries'])
+        self.assertEqual(['plan','rank'],self.fake_hosts)
+        self.assertEqual(3,len(self.github_calls))
+        self.assertEqual(self.github_calls[0],self.github_calls[1])
+
+    def test_interrupt_during_optional_star_sampling_resumes_only_local_save(self):
+        self.answers = [plan(),selected('test')]
+        self.searches = [['test']]
+        with patch('radar.discovery.atomic_json',side_effect=subprocess.TimeoutExpired('worker', 900)):
+            run = self.failure('run_timeout')
+        self.assertEqual(('saving','saving'),(run['stage'],run['resume_stage']))
+        self.assertEqual(self.old,read_json(self.report,{}))
+        saved = self.execute(run['resume_id'])
+        self.assertEqual('org/test',saved['candidates'][0]['full_name'])
+        self.assertEqual('selected',saved['discovery_log'][0]['stage'])
+        self.assertEqual(1,saved['search_stats']['pool_size'])
+        self.assertEqual(['plan','rank'],self.fake_hosts)
+        self.assertEqual(2,len(self.github_calls))
+
     def test_failed_save_never_repeats_completed_ranking(self):
         self.answers = [plan(),selected('test')]
         self.searches = [['test']]
@@ -181,13 +308,15 @@ class Attempts(unittest.TestCase):
         self.execute(run['resume_id'])
         self.assertEqual('completed',self.current()['status'])
         self.assertEqual(['plan','rank'],self.fake_hosts)
+        run, = self.server.snapshot()['usage_runs']
+        self.assertEqual([c['stage'] for c in run['calls']], ['planning','ranking'])
         self.assertEqual(2,len(self.github_calls))
         self.assertEqual(1,rec_history.history(self.state)['org/test']['times_recommended'])
 
     def test_invalidated_resume_never_restarts_or_charges(self):
         self.answers = [plan(), ModelError('api_quota')]
         self.searches = [['test']]
-        token = self.failure('api_quota')['resume_id']
+        token = self.preview('api_quota')['resume_id']
         settings = load_settings(self.home)
         for change in ({'model_provider':'codex'},{'reasoning_effort':'high'},{'min_stars':20},
                        {'work_days':15},{'repeat_days':0},{'recommendation_count':2},{'use_codex_model':False}):
@@ -214,7 +343,7 @@ class Attempts(unittest.TestCase):
         self.assertEqual('planning',run['stage'])
         self.assertFalse(run['can_resume'])
         with patch('radar.retry._dpapi',side_effect=OSError):
-            run = self.failure('api_network')
+            run = self.preview('api_network')
             self.assertFalse(run['can_resume'])
         self.assertFalse((self.state/retry.CHECKPOINT).exists())
         self.assertEqual(self.old,read_json(self.report,{}))

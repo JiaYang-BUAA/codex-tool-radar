@@ -5,13 +5,13 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import threading
 from . import __version__ as VERSION
 from .model_config import API_EFFORTS, EFFORTS, PROVIDERS, ModelError, api_models, codex_catalog, key_status
-from . import interests, rec_history, retry
+from . import diagnostics, interests, rec_history, retry, usage
+from .key_store import Exchange, github_token_path, save_github_token
 from .scheduler import process_lock, ACTIONS, BusyError, load_settings, read_json, run_action, save_settings
 
 LEGACY_URIS = ('ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html',
@@ -19,7 +19,8 @@ LEGACY_URIS = ('ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html',
                'ui://tool-radar/0.5.2/app.html', 'ui://tool-radar/0.5.3/app.html',
                'ui://tool-radar/0.6.0/app.html', 'ui://tool-radar/0.6.1/app.html',
                'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html', 'ui://tool-radar/0.7.1/app.html', 'ui://tool-radar/0.7.2/app.html', 'ui://tool-radar/0.8.0/app.html', 'ui://tool-radar/0.8.1/app.html', 'ui://tool-radar/0.8.2/app.html', 'ui://tool-radar/0.8.3/app.html')
-LEGACY_URIS += ('ui://tool-radar/0.9.0/app.html', 'ui://tool-radar/0.9.1/app.html')
+LEGACY_URIS += ('ui://tool-radar/0.9.0/app.html', 'ui://tool-radar/0.9.1/app.html', 'ui://tool-radar/0.9.2/app.html', 'ui://tool-radar/0.9.3/app.html', 'ui://tool-radar/0.9.4/app.html', 'ui://tool-radar/0.9.5/app.html', 'ui://tool-radar/0.9.6/app.html')
+LEGACY_URIS += ('ui://tool-radar/0.9.7/app.html', 'ui://tool-radar/0.10.0/app.html', 'ui://tool-radar/0.10.1/app.html', 'ui://tool-radar/0.10.2/app.html')
 URI = f'ui://tool-radar/{VERSION}/app.html'
 MIME = 'text/html;profile=mcp-app'
 PANEL_LOG_LIMIT = 1024
@@ -32,6 +33,35 @@ ICON = 'data:image/svg+xml;base64,' + base64.b64encode((Path(__file__).resolve()
 
 def stamp():
     return datetime.now(timezone.utc).isoformat()
+
+
+def panel_quota(quota):
+    """Never send raw upstream headers, bodies or token metadata to the panel."""
+    if not isinstance(quota, dict):
+        return None
+    auth, status = quota.get('auth'), quota.get('status')
+    if auth not in ('token','gh','anonymous','unknown') or status not in ('ok','limited','unavailable','unauthorized'):
+        return None
+    try:
+        checked = datetime.fromisoformat(quota['checked_at'])
+        if not checked.tzinfo:
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    view = {'auth':auth, 'status':status, 'checked_at':checked.isoformat()}
+    for field in ('retry_at','cache_hits'):
+        value = quota.get(field)
+        if type(value) is int and 0 <= value <= 253402300799:
+            view[field] = value
+    for resource in ('core','search'):
+        row = quota.get(resource)
+        view[resource] = {}
+        if isinstance(row, dict):
+            for name in ('limit','remaining','reset'):
+                value = row.get(name)
+                if type(value) is int and 0 <= value <= 253402300799:
+                    view[resource][name] = value
+    return view
 
 
 def panel_report(action, report):
@@ -67,7 +97,7 @@ def panel_report(action, report):
         card_fields = ('full_name', 'html_url', 'project_name', 'project_url', 'project_description',
                        'skill_name', 'skill_url', 'skill_description', 'description', 'stargazers_count',
                        'is_collection', 'collection_repository', 'reason', 'use_case',
-                       'existing_tools_comparison', 'discovery_channels')
+                       'existing_tools_comparison', 'discovery_channels', 'ranking_fallback')
         result[key] = [{k: row[k] for k in card_fields if k in row} for row in rows]
         if isinstance(report.get('errors'), list):
             result['errors'] = [{'code': e.get('code')} for e in report['errors'] if isinstance(e, dict)]
@@ -129,13 +159,24 @@ def tools():
     models = tool('radar_models', '读取模型列表', {
         'provider': {'type':'string', 'enum':list(PROVIDERS)}, 'refresh': {'type':'boolean'}}, ['provider'])
     models['annotations']['openWorldHint'] = True
+    probe = tool('radar_test_connection', '测试 OpenAI API 连接和模型列表权限，不生成推荐')
+    probe['annotations']['openWorldHint'] = True
+    quota = tool('radar_github_quota', '刷新 GitHub API 额度，不生成推荐')
+    quota['annotations']['openWorldHint'] = True
+    token = tool('radar_github_token', '保存或移除本机 GitHub 个人访问令牌', {
+        'github_token_encrypted': {'type':'string', 'minLength':512, 'maxLength':512},
+        'remove_github_token': {'type':'boolean'}})
+    token['annotations']['readOnlyHint'] = False
+    token['annotations']['idempotentHint'] = False
+    public = tool('radar_key_public', '获取本次保存所需的加密公钥', {
+        'purpose':{'type':'string', 'enum':['openai','github']}})
     return [opening, tool('radar_snapshot', '读取工具雷达上次结果'), settings,
             tool('radar_run', '运行工具雷达只读检查',
                  {'action': {'type': 'string', 'enum': list(ACTIONS)},
                   'resume_id': {'type':'string','pattern':'^[a-f0-9]{32}$'},
                   'query': {'type': 'string', 'maxLength': 200}}, ['action']),
             tool('radar_job', '读取工具雷达检查进度', {'job_id': {'type': 'string'}}, ['job_id']),
-            tool('radar_key_public', '获取本次保存所需的加密公钥'), history, feedback, models, topics]
+            public, history, feedback, models, topics, probe, quota, token]
 
 
 class RadarServer:
@@ -147,8 +188,54 @@ class RadarServer:
         self.lock = threading.Lock()
         self.executor = None
         self._dashboard = None
-        self._exchange = None
+        self._exchanges = {}
         self.runner = runner or subprocess.run
+
+    def _github_status(self, *, refresh=False):
+        if refresh:
+            from .github import GitHub, GitHubError
+            quota = None
+            try:
+                client = GitHub()
+                client.configure(self.home)
+                quota = panel_quota(client.preflight())
+            except (OSError, ValueError, GitHubError, subprocess.TimeoutExpired):
+                pass
+            if quota is None:
+                quota = {'auth':'unknown','status':'unavailable','checked_at':stamp(),'core':{},'search':{}}
+        else:
+            try:
+                quota = panel_quota(read_json(self.report_dir.parent/'github-quota.json', None, max_bytes=16384))
+            except (ValueError, OSError):
+                quota = None
+        return {'github_token_saved':github_token_path(self.home).is_file(), 'github_quota':quota}
+
+    def _seal(self, purpose, ciphertext):
+        exchange = self._exchanges.pop(purpose, None)
+        if exchange is None:
+            raise ValueError('Key exchange expired')
+        try:
+            return exchange.seal(ciphertext, purpose=purpose)
+        finally:
+            exchange.close()
+
+    def _save_github_token(self, args):
+        if set(args) == {'github_token_encrypted'}:
+            sealed = self._seal('github', args['github_token_encrypted'])
+        elif set(args) == {'remove_github_token'} and args['remove_github_token'] is True:
+            sealed = None
+            pending = self._exchanges.pop('github', None)
+            if pending:
+                pending.close()
+        else:
+            raise ValueError('Invalid credential operation')
+        directory = self.report_dir.parent
+        with process_lock(directory/'github-token.lock'):
+            # Never show the previous account's quota after a credential change.
+            for name in ('github-quota.json','github-quota.json.bak'):
+                (directory/name).unlink(missing_ok=True)
+            save_github_token(self.home, sealed)
+        return {'github_token_saved':sealed is not None, 'github_quota':None}
 
     def snapshot(self):
         reports, warnings = {}, []
@@ -177,6 +264,21 @@ class RadarServer:
         except (OSError, ValueError):
             runs = {}
             warnings.append('上次运行记录损坏，下次手动检查时将重建。')
+        run = runs.get('recommend')
+        if (isinstance(run, dict) and run.get('status') == 'partial' and run.get('ranking_preview') is True
+                and retry.valid_id(run.get('run_id'))):
+            # A fallback is scoped to exactly one attempt. Keep the successful report intact.
+            try:
+                preview = read_json(self.report_dir/'ranking-preview.json', None, max_bytes=20_000_000)
+                if (isinstance(preview, dict) and preview.get('preview_id') == run['run_id']
+                        and isinstance(preview.get('search_stats'), dict)
+                        and preview['search_stats'].get('ranking_fallback') is True
+                        and isinstance(preview.get('candidates'), list) and preview['candidates']):
+                    reports['recommend'] = panel_report('recommend', preview)
+            except (OSError, ValueError, RecursionError):
+                pass
+        failures = diagnostics.public(runs)
+        runs.pop(diagnostics.KEY, None)
         schedule_info['last_runs'] = runs
         try:
             dismissed = rec_history.dismissed(rec_history.stored(directory, warnings))
@@ -189,11 +291,21 @@ class RadarServer:
             topics = []
             warnings.append('长期关注方向暂时无法读取，请检查本地记录。')
         return {'reports': reports, 'settings': settings, 'scheduler': schedule_info, 'interests': topics,
-                'recommendation_run': retry.status(directory, runs.get('recommend'), settings),
+                'recommendation_run': self._status(directory, runs.get('recommend'), settings),
+                'recommendation_failures': failures,
+                'usage_runs': usage.history(directory, warnings, active=runs.get('recommend')),
                 'dismissed_repos':dismissed,
                 'codex_models': list(catalog), 'effort_options': {'openai': API_EFFORTS, 'codex': catalog},
                 **key_status(self.home),
+                **self._github_status(),
                 'version': VERSION, 'warnings': warnings}
+
+    @staticmethod
+    def _status(directory, run, settings):
+        view = retry.status(directory, run, settings)
+        if view and view.get('status') in ('failed', 'partial'):
+            view.update(diagnostics.network(run))
+        return view
 
     def recommendation_status(self, ident=None):
         directory = self.report_dir.parent
@@ -202,7 +314,7 @@ class RadarServer:
             if not isinstance(run, dict) or (ident and run.get('run_id') != ident):
                 return None
             settings = load_settings(self.home) if run.get('status') in ('failed', 'partial') else None
-            return retry.status(directory, run, settings)
+            return self._status(directory, run, settings)
         except (OSError, ValueError):
             return None
 
@@ -212,9 +324,8 @@ class RadarServer:
         if resume_id is not None and (action != 'recommend' or not retry.valid_id(resume_id)):
             raise ValueError('Invalid resume ID')
         if action == 'discover':
-            if not isinstance(query, str) or not query.strip() or len(query) > 200:
-                raise ValueError('Search requires 1–200 generic keyword characters')
-            if re.search(r'https?://|[A-Za-z]:[\\/]|sk-[A-Za-z0-9]|gh[pousr]_|[\r\n]', query):
+            from .github import safe_search_text
+            if not safe_search_text(query) or not query.strip():
                 raise ValueError('Use generic keywords without paths, URLs or credentials')
         elif query is not None:
             raise ValueError('Query applies only to discovery')
@@ -259,6 +370,8 @@ class RadarServer:
         with self.lock:
             if ident not in self.jobs: raise ValueError('Unknown job ID')
             job = dict(self.jobs[ident])
+        if job['action'] == 'recommend':
+            job['usage_runs'] = usage.history(self.report_dir.parent, active={'run_id':ident, 'status':job['status']})
         if job['action'] == 'recommend' and job['status'] in ('running','failed'):
             progress = self.recommendation_status(ident)
             if progress and progress['status'] == job['status']:
@@ -303,6 +416,13 @@ class RadarServer:
                 return {'content': [{'type': 'text', 'text': '工具雷达'}],
                         'structuredContent': {'version': VERSION}}
             if name == 'radar_snapshot': result = self.snapshot()
+            elif name == 'radar_github_quota':
+                result = self._github_status(refresh=True)
+            elif name == 'radar_github_token':
+                result = self._save_github_token(args)
+            elif name == 'radar_test_connection':
+                from .api_transport import check_connection
+                result = check_connection(self.home)
             elif name == 'radar_models':
                 if args['provider'] not in PROVIDERS or type(args.get('refresh', False)) is not bool:
                     raise ValueError('Invalid model source')
@@ -330,11 +450,14 @@ class RadarServer:
                 with process_lock(self.report_dir.parent/'record.lock'):
                     result = rec_history.feedback(self.report_dir.parent, args['repo'], value, existing_only=True)
             elif name == 'radar_key_public':
-                from .key_store import Exchange
-                if self._exchange:
-                    self._exchange.close()
-                self._exchange = Exchange()
-                result = {'jwk': self._exchange.public()}
+                purpose = args.get('purpose','openai')
+                if purpose not in ('openai','github'):
+                    raise ValueError('Invalid key purpose')
+                old = self._exchanges.pop(purpose, None)
+                if old:
+                    old.close()
+                self._exchanges[purpose] = Exchange()
+                result = {'jwk': self._exchanges[purpose].public()}
             elif name == 'radar_run':
                 if 'resume_id' in args and not retry.valid_id(args['resume_id']):
                     raise ValueError('Invalid resume ID')
@@ -352,13 +475,7 @@ class RadarServer:
                     raise ValueError('Invalid key operation')
                 sealed = b'' if remove else None
                 if 'api_key_encrypted' in args:
-                    exchange, self._exchange = self._exchange, None
-                    if exchange is None:
-                        raise ValueError('Key exchange expired')
-                    try:
-                        sealed = exchange.seal(args.pop('api_key_encrypted'))
-                    finally:
-                        exchange.close()
+                    sealed = self._seal('openai', args.pop('api_key_encrypted'))
                 if sealed is not None and (args.get('model_provider') != 'openai' or args.get('use_codex_model') is not True):
                     raise ValueError('Key changes require explicit API selection')
                 result = save_settings(self.home, self.root, sealed_key=sealed, **args)
@@ -391,8 +508,9 @@ class RadarServer:
         return {'jsonrpc': '2.0', 'id': ident, 'error': error}
 
     def close(self):
-        if self._exchange:
-            self._exchange.close()
+        for exchange in self._exchanges.values():
+            exchange.close()
+        self._exchanges.clear()
         if self.executor is not None:
             self.executor.shutdown(wait=True, cancel_futures=True)
 

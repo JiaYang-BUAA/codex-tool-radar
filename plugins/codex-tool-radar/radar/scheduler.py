@@ -10,9 +10,9 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .model_config import key_path, validate_min_stars, MESSAGES, MODEL_DEFAULTS, ModelError, model_options, without_api_credentials
+from .model_config import RUN_TIMEOUT, key_path, validate_min_stars, MESSAGES, MODEL_DEFAULTS, ModelError, model_options, without_api_credentials
 from .rec_history import windows
-from . import retry
+from . import retry, diagnostics
 from .state import _replace, atomic_json, read_json
 
 INTERVALS = (0, 6, 12, 24, 72, 168)
@@ -93,10 +93,6 @@ def _task_target(home, root):
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
-def _ps_quote(value):
-    return "'" + str(value).replace("'", "''") + "'"
-
-
 def configure_windows_task(home, root, enabled, runner=subprocess.run):
     if os.name != 'nt':
         if enabled: raise RuntimeError('Persistent scheduling is supported on Windows only')
@@ -106,28 +102,37 @@ def configure_windows_task(home, root, enabled, runner=subprocess.run):
         raise RuntimeError('pythonw.exe required for hidden scheduled execution')
     import shutil
     shell = shutil.which('pwsh')
-    if not shell: raise RuntimeError('PowerShell 7 is required for scheduled execution')
+    if not shell:
+        builtin = Path(os.environ.get('SystemRoot', ''))/'System32/WindowsPowerShell/v1.0/powershell.exe'
+        if not builtin.is_absolute() or not builtin.is_file():
+            raise RuntimeError('Windows PowerShell or PowerShell 7 is required for scheduled execution')
+        shell = str(builtin)
     name = task_name(home)
+    env = without_api_credentials()
+    env['RADAR_TASK_NAME'] = name
     if enabled:
-        arguments = subprocess.list2cmdline([str(Path(root)/'scripts'/'radar.py'), '--home', str(Path(home)), 'schedule-tick'])
-        script = f"""$ErrorActionPreference = 'Stop'
-$action = New-ScheduledTaskAction -Execute {_ps_quote(executable)} -Argument {_ps_quote(arguments)} -WorkingDirectory {_ps_quote(root)}
+        # Keep paths out of PowerShell source, including spaces, apostrophes and smart quotes.
+        env['RADAR_TASK_EXE'] = str(executable)
+        env['RADAR_TASK_CWD'] = str(root)
+        env['RADAR_TASK_ARGS'] = subprocess.list2cmdline([str(Path(root)/'scripts'/'radar.py'), '--home', str(Path(home)), 'schedule-tick'])
+        script = """$ErrorActionPreference = 'Stop'
+$action = New-ScheduledTaskAction -Execute $env:RADAR_TASK_EXE -Argument $env:RADAR_TASK_ARGS -WorkingDirectory $env:RADAR_TASK_CWD
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15)
 $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Hidden
-Register-ScheduledTask -TaskName {_ps_quote(name)} -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-$task = Get-ScheduledTask -TaskName {_ps_quote(name)}
-if ($task.State -eq 'Disabled') {{ throw 'Task disabled' }}
+Register-ScheduledTask -TaskName $env:RADAR_TASK_NAME -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+$task = Get-ScheduledTask -TaskName $env:RADAR_TASK_NAME
+if ($task.State -eq 'Disabled') { throw 'Task disabled' }
 """
     else:
-        script = f"""$ErrorActionPreference = 'Stop'
-$task = Get-ScheduledTask -TaskName {_ps_quote(name)} -ErrorAction SilentlyContinue
-if ($null -ne $task) {{ Unregister-ScheduledTask -TaskName {_ps_quote(name)} -Confirm:$false }}
+        script = """$ErrorActionPreference = 'Stop'
+$task = Get-ScheduledTask -TaskName $env:RADAR_TASK_NAME -ErrorAction SilentlyContinue
+if ($null -ne $task) { Unregister-ScheduledTask -TaskName $env:RADAR_TASK_NAME -Confirm:$false }
 exit 0
 """
     encoded = base64.b64encode(script.encode('utf-16le')).decode()
     result = runner([shell, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
-                    capture_output=True, text=True, env=without_api_credentials(), timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+                    capture_output=True, env=env, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
     if result.returncode: raise RuntimeError('Could not configure Windows scheduled task')
     return {'registered': enabled, 'task_name': name, 'poll_minutes': 15,
             'condition': '当前 Windows 用户已登录、电脑未关机，联网操作需要网络；休眠恢复后补查，不唤醒电脑。',
@@ -172,7 +177,8 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
         info_path = state/'schedule-info.json'
         recovery = []
         try:
-            info = read_json(info_path, {}, warnings=recovery)
+            # A fresh profile has no task. Ordinary edits need no shell or scheduler access.
+            info = read_json(info_path, {'registered': False}, warnings=recovery)
         except (ValueError, OSError):
             info = {}
         enabled = bool(recommend_hours or updates_hours)
@@ -268,6 +274,10 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
             prior = retry.status(state, runs.get(action), load_settings(home))
             if not prior or prior.get('resume_id') != resume_id:
                 raise ModelError('resume_invalid')
+        if action == 'recommend':
+            previous_errors = diagnostics.collect(runs)
+            if previous_errors:
+                runs[diagnostics.KEY] = previous_errors
         runs[action] = {'started_at': instant.isoformat(), 'status': 'running'}
         if action == 'recommend':
             run_id = run_id or os.urandom(16).hex()
@@ -291,25 +301,30 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
             # At most three model passes plus bounded GitHub verification.
             # Keep the outer budget above the model adapter's own bounded timeout.
             options = {'capture_output': True, 'text': True, 'encoding': 'utf-8',
-                       'timeout': 900 if action == 'recommend' else 360, 'cwd': str(root)}
+                       'timeout': RUN_TIMEOUT if action == 'recommend' else 360, 'cwd': str(root)}
             if action != 'recommend':
                 options['env'] = without_api_credentials()
             if os.name == 'nt': options['creationflags'] = subprocess.CREATE_NO_WINDOW
             process = runner(command, **options)
             if process.returncode:
-                code = (process.stderr or '').strip().removeprefix('radar-model:')
-                if action == 'recommend' and code in MESSAGES:
-                    raise ModelError(code)
+                err = diagnostics.decode_error(process.stderr) if action == 'recommend' else None
+                if err:
+                    raise err
                 raise RuntimeError('Check process failed')
             report = json.loads(process.stdout)
             if not isinstance(report, dict): raise ValueError('Invalid report')
+            partial_network = diagnostics.network(report.pop('partial_network', None))
             report.setdefault('generated_at', now().isoformat())
-            atomic_json(state/'reports'/(action+'.json'), report)
+            if action == 'recommend' and report.get('partial_error') and report.get('search_stats',{}).get('ranking_fallback'):
+                runs[action]['ranking_preview'] = True
+                atomic_json(state/'reports'/'ranking-preview.json', dict(report, preview_id=run_id), backup=False)
+            else:
+                atomic_json(state/'reports'/(action+'.json'), report)
             runs[action].update(status='completed', completed_at=now().isoformat())
             if action == 'recommend':
                 code = report.get('partial_error')
                 if isinstance(code, str) and code in MESSAGES:
-                    runs[action].update(status='partial', stage=retry.progress(state, run_id), error_code=code)
+                    runs[action].update(status='partial', stage=retry.progress(state, run_id), error_code=code, **partial_network)
                 else:
                     retry.clear(state)
             atomic_json(state/'schedule-runs.json', runs)
@@ -322,6 +337,7 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
                     exc = ModelError('run_timeout')
                 if isinstance(exc, ModelError):
                     runs[action]['error_code'] = exc.code
+                    runs[action].update(diagnostics.network(getattr(exc, 'network', None)))
             atomic_json(state/'schedule-runs.json', runs)
             if isinstance(exc, ModelError):
                 raise exc from None

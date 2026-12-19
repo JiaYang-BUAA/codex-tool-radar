@@ -94,8 +94,9 @@ def main(argv=None):
                         attempt.save('saving', None, result=result)
                 result.update(rec_history.windows(settings))
                 result['generated_at'] = datetime.now(timezone.utc).isoformat()
-                with process_lock(state_dir/'record.lock'):
-                    rec_history.record_report(state_dir, result)
+                if not result.get('search_stats',{}).get('ranking_fallback'):
+                    with process_lock(state_dir/'record.lock'):
+                        rec_history.record_report(state_dir, result)
         elif args.command == 'context':
             days = args.days if args.days is not None else load_settings(args.home)['work_days']
             result = recent_work(args.home, days=max(1, min(days, 365)), limit=max(1, min(args.limit, 100)))
@@ -145,7 +146,10 @@ def main(argv=None):
             elif args.command == 'discover':
                 history = rec_history.history(state_dir)
                 blocked = rec_history.excluded(history, load_settings(args.home)['repeat_days'])
-                result = search(GitHub(), args.query, inventory['items'], set(history),
+                github = GitHub()
+                github.configure(args.home)
+                locks.callback(github.save_quota)
+                result = search(github, args.query, inventory['items'], set(history),
                                 max(1, min(args.limit, 30)), excluded=blocked)
             else:
                 items = inventory['items']
@@ -165,7 +169,10 @@ def main(argv=None):
                         selected.append(item)
                         count += bool(item.get('source'))
                 baselines = read_json(state_dir / 'baselines.json', {})
-                result = check_updates(selected, GitHub(), baselines)
+                github = GitHub()
+                github.configure(args.home)
+                locks.callback(github.save_quota)
+                result = check_updates(selected, github, baselines)
                 checked_at = datetime.now(timezone.utc).isoformat()
                 for row in result['results']:
                     row['checked_at'] = checked_at
@@ -190,7 +197,8 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except ModelError as exc:
-        print('radar-model:' + exc.code, file=sys.stderr)
+        from .diagnostics import encode_error
+        print(encode_error(exc), file=sys.stderr)
         return 1
     except (OSError, ValueError, RuntimeError) as exc:
         print(f'Radar failed ({type(exc).__name__}); inspect local file access/JSON without exposing credentials.', file=sys.stderr)

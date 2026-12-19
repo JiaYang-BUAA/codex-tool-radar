@@ -5,6 +5,8 @@ import re
 
 from .state import read_json, atomic_json
 
+# Three extended model calls, GitHub verification, quota wait and startup.
+RUN_TIMEOUT = 28 * 60
 DEFAULT_MODEL = 'gpt-6.2-sol'
 MODEL_DEFAULTS = {'model_provider': 'codex', 'codex_model': DEFAULT_MODEL,
                   'api_model': DEFAULT_MODEL, 'reasoning_effort': 'high'}
@@ -40,7 +42,7 @@ def validate_min_stars(value):
 
 
 def valid_id(value):
-    return (isinstance(value, str) and not value.lower().startswith('sk-')
+    return (isinstance(value, str) and not re.match(r'(?:sk-|gh[pousr]_|github_pat_)', value, re.I)
             and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,99}', value)))
 
 
@@ -55,7 +57,13 @@ def model_options(values, home, *, strict=True, catalog=None):
     else:
         if catalog is None:
             catalog = codex_catalog(home)
+        # A fresh account may not offer the preferred model. An explicit ID
+        # (including a custom one) must survive an incomplete or changed cache.
+        if 'codex_model' not in values and DEFAULT_MODEL not in catalog and catalog:
+            options['codex_model'] = next(iter(catalog))
         levels = catalog.get(options['codex_model'], STANDARD)
+        if 'codex_model' not in values and 'reasoning_effort' not in values:
+            strict = False
     effort = options['reasoning_effort']
     if effort not in levels:
         if strict:
@@ -72,7 +80,7 @@ def codex_catalog(home):
         rows = read_json(Path(home)/'models_cache.json', {}, max_bytes=4_000_000).get('models')
     except (OSError, ValueError):
         rows = None
-    catalog = {DEFAULT_MODEL: STANDARD}
+    catalog = {}
     if isinstance(rows, list):
         for row in rows:
             if (isinstance(row, dict) and row.get('visibility') == 'list'
@@ -85,15 +93,14 @@ def codex_catalog(home):
                 catalog[row['slug']] = tuple(v for v in FIXED if v in declared) or STANDARD
                 if len(catalog) >= 100:
                     break
-    return catalog
+    return catalog or {DEFAULT_MODEL: STANDARD}
 
 
 def api_models(home, refresh=False):
     """Use only the active credential's catalog. Never forward provider error bodies."""
     import hashlib
-    import json
     import time
-    from http.client import HTTPSConnection, HTTPException
+    from .api_transport import catalog
 
     try:
         key = api_key(home)
@@ -114,31 +121,10 @@ def api_models(home, refresh=False):
     if ids and not refresh and type(age) is int and 0 <= time.time() - age < 86400:
         return {'models': ids, 'cached': True}
 
-    error = '暂时无法读取 API 模型，请稍后刷新。'
     try:
-        connection = HTTPSConnection('api.openai.com', timeout=6)
-        try:
-            connection.request('GET', '/v1/models', headers={'Authorization': 'Bearer ' + key})
-            response = connection.getresponse()
-            if response.status != 200:
-                error = {401: MESSAGES['invalid_key'], 403: '当前密钥无权读取模型列表。',
-                         429: '模型列表请求过于频繁，请稍后刷新。'}.get(response.status, error)
-                raise ValueError()
-            body = response.read(2_000_001)
-            if len(body) > 2_000_000:
-                raise ValueError()
-            payload = json.loads(body)
-            if not isinstance(payload, dict) or not isinstance(payload.get('data'), list):
-                raise ValueError()
-            models = sorted({r['id'] for r in payload['data']
-                             if isinstance(r, dict) and valid_id(r.get('id'))})
-            if not models:
-                error = '接口未返回有效模型，请检查密钥权限。'
-                raise ValueError()
-        finally:
-            connection.close()
-    except (OSError, HTTPException, ValueError, RecursionError):
-        return {'models': ids, 'cached': bool(ids), 'error': error}
+        models = catalog(key, {})
+    except ModelError as exc:
+        return {'models': ids, 'cached': bool(ids), 'error': str(exc)}
     try:
         atomic_json(path, {'identity': identity, 'timestamp': int(time.time()), 'models': models}, backup=False)
     except OSError:
@@ -184,13 +170,16 @@ def api_key(home=None):
 
 # Only known error codes cross the subprocess boundary. Never relay provider bodies or CLI output.
 MESSAGES = {
+    'github_rate_limit': 'GitHub 请求额度已用完或正在限流。请在「调用记录」查看恢复时间，稍后继续。',
+    'github_auth': 'GitHub 身份验证失败，请检查已保存的 GitHub Token 或 GitHub CLI 登录状态。',
+    'github_preflight': '无法确认 GitHub 可用额度，本轮未调用模型。请检查网络并在「调用记录」刷新额度。',
     'github_search': '未取得 GitHub 搜索结果，请检查网络或 GitHub 请求额度后重试。',
     'github_readme': '找到了候选仓库，但没有取得可核实的说明。请稍后重试。',
     'invalid_plan': '模型未返回安全有效的检索词，本次未查询 GitHub。请重新生成。',
     'invalid_selection': '模型筛选结果格式有误或引用了未核实项目，已停止采用该结果。',
     'resume_invalid': '上次进度已失效或设置已变化，请重新生成推荐。',
-    'run_timeout': '本次推荐超过 15 分钟，已停止等待。',
-    'codex_timeout': 'Codex 分析超过 240 秒，请稍后重试。',
+    'run_timeout': f'本次推荐超过 {RUN_TIMEOUT // 60} 分钟，已停止等待。',
+    'codex_timeout': 'Codex 分析超时，请稍后重试或降低推理强度。',
     'missing_key': '请在设置中选择 OpenAI API，填写 API Key 并保存。',
     'saved_key': '无法读取已保存的密钥，请在设置中重新填写 API Key。',
     'invalid_key': 'OpenAI API 身份验证失败，请检查密钥。',
@@ -201,6 +190,14 @@ MESSAGES = {
     'api_rate_limit': 'OpenAI API 请求过于频繁，请稍后重试。',
     'api_quota': 'OpenAI API 额度不足或已达使用上限，请检查余额及组织、项目和密钥的限额。',
     'api_dns': '无法解析 OpenAI API 域名，请检查网络和 DNS 设置。',
+    'api_proxy_config': '代理配置不可用。请使用无需身份验证的 HTTP 代理地址，支持 HTTPS 隧道。',
+    'api_proxy': '无法通过代理建立连接，请确认代理正在运行并允许访问 OpenAI API。',
+    'api_certificate': 'OpenAI API 证书验证失败，请检查系统时间和证书信任设置。',
+    'api_catalog': '未读取到有效的模型列表，请检查密钥权限或稍后重试。',
+    'api_catalog_permission': '当前密钥无权读取模型列表。',
+    'api_catalog_limit': '模型列表请求过于频繁，请稍后刷新。',
+    'run_failed': '推荐任务中断，请检查本机服务和文件访问权限。',
+    'save_failed': '本地保存未完成，请检查磁盘空间和文件访问权限。',
     'api_tls': '与 OpenAI API 的安全连接失败，请检查系统时间、证书和代理设置。',
     'api_network': '无法连接 OpenAI API 或连接已中断，请检查网络后重试。',
     'api_timeout': '等待 OpenAI API 响应超时，请稍后重试或降低推理强度。',

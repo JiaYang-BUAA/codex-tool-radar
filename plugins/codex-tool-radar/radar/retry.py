@@ -9,7 +9,7 @@ import time
 
 from . import rec_history
 from .key_store import _dpapi
-from .model_config import MESSAGES, ModelError, api_key, key_status
+from .model_config import RUN_TIMEOUT, MESSAGES, ModelError, api_key, key_status
 from .state import atomic_json, read_json
 
 STAGES = ('prepare', 'planning', 'search', 'ranking', 'extra_search', 'extra_ranking', 'saving')
@@ -17,6 +17,7 @@ PROGRESS = 'recommend-progress.json'
 CHECKPOINT = 'recommend-resume.json'
 MAX_BYTES = 2_000_000
 TTL = 3600
+STALE_AFTER = RUN_TIMEOUT + 60
 
 
 def valid_id(value):
@@ -85,7 +86,7 @@ def status(state, run, settings):
     if view['status'] == 'running':
         view['stage'] = progress(state, ident)
         start = view.get('started_at')
-        if not start or not -60 <= (datetime.now(timezone.utc)-datetime.fromisoformat(start)).total_seconds() <= 960:
+        if not start or not -60 <= (datetime.now(timezone.utc)-datetime.fromisoformat(start)).total_seconds() <= STALE_AFTER:
             view.update(status='failed', error='上次推荐长时间没有完成记录，进程可能已中断。')
     elif run.get('stage') in STAGES:
         view['stage'] = run['stage']
@@ -97,8 +98,16 @@ def status(state, run, settings):
         elif valid_id(ident):
             view.setdefault('error','推荐任务中断，请检查本机服务和文件访问权限。')
         checkpoint = _load(state, settings, ident)
-        if not checkpoint and view.get('stage') == 'prepare':
-            checkpoint = _load(state, settings, run.get('resume_source'))
+        if not checkpoint and valid_id(run.get('resume_source')):
+            # A resumed worker can stop between publishing its stage and
+            # resealing the checkpoint with the new run ID. Only reoffer
+            # the source for that same step, never a preceding paid step.
+            source = _load(state, settings, run['resume_source'])
+            stage = view.get('stage')
+            if source and (stage == 'prepare' or stage == source['stage']
+                           or (stage == 'extra_ranking' and source['stage'] == 'ranking'
+                               and source.get('result', {}).get('search_stats', {}).get('rounds') == 2)):
+                checkpoint = source
         # Never offer a paid stage that has already finished.
         if checkpoint and view.get('stage') == 'saving' and checkpoint['stage'] != 'saving':
             checkpoint = None

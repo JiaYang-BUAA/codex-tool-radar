@@ -57,6 +57,26 @@ class DiscoveryTests(unittest.TestCase):
         (self.home/'session_index.jsonl').write_text('\n'.join(map(json.dumps,rows)),encoding='utf8')
         atomic_json(self.state/'recommendations.json',{'org/dismissed':{'feedback':'rejected'}})
 
+    def test_single_rejection_never_destroys_23_siblings(self):
+        from radar.model_recommend import _safe_plan
+        words = ('pdf','cad','mesh','office','image','document','video','csv')
+        items=[dict(pain_point='test',query=w+' analysis',broad_query=w+' extraction',
+                    alternate_query=w+' tools') for w in words]
+        for term in ['task-based scheduling','disk-usage monitor','HTTP client','GitHub automation',
+                     'token counting','Node.js tools','H.264 encoder']:
+            items[-1]['alternate_query']=term
+            with self.subTest(term=term):
+                self.assertEqual([16,8],list(map(len,_query_batches(items))))
+        for term in ['ghp_xxxxxxxxxxxx','github_pat_safe_example','sk-abcdef key','private key',
+                     'api-key abcdef','access token','token abcdef','user234 pdf',
+                     'private.example text','https://site.invalid','owner/repo tool','user@test.invalid']:
+            items[-1]['alternate_query']=term
+            with self.subTest(term=term):
+                plan=_safe_plan(items,{})
+                self.assertEqual([16,7],list(map(len,_query_batches(plan['needs']))))
+                self.assertNotIn(term,str(plan))
+                self.assertEqual(1,plan['filter_stats']['plan_skipped'])
+
     def test_technical_terms_keep_privacy_filters(self):
         for term in ['3D modeling MCP','2D CAD','WebGL 3D','H264 encoding','OpenFOAM 3D','3D printing']:
             self.assertTrue(valid_query(term),term)
@@ -67,7 +87,7 @@ class DiscoveryTests(unittest.TestCase):
                          [[('pdf tools','PDF')],[]])
 
     def test_model_receives_deep_hit_without_target_or_model_query_for_cad(self):
-        def analyze(home,prompt,schema,*args):
+        def analyze(home,prompt,schema,*args,usage):
             data=json.loads(prompt.split('DATA=')[1])
             if 'needs' in schema['properties']:
                 self.assertEqual(len(data['work_titles']),110)

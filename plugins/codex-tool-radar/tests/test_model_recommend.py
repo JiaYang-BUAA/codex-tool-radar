@@ -44,7 +44,7 @@ class ModelTests(unittest.TestCase):
                     return {'items':[{'full_name':f'demo/pdf{i}','description':'PDF extraction'} for i in range(60)]}
                 return super().get(path)
         for limit in (1,8,30):
-            def model(home,prompt,schema,model_id,effort):
+            def model(home,prompt,schema,model_id,effort,*,usage):
                 if 'needs' in schema['properties']:
                     return {'needs':[{'query':'pdf table extraction','pain_point':'提取报告'}]}
                 self.assertEqual(schema['properties']['selected']['maxItems'],limit)
@@ -75,7 +75,11 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(result['recommendation_mode'],'codex')
         choice['selected'][0]['candidate_id']='invented/repo'
         with patch('radar.model_recommend._run_model',side_effect=[plan,choice]):
-            with self.assertRaises(RuntimeError): recommend_with_codex(Path('unused'))
+            preview = recommend_with_codex(Path('unused'))
+            self.assertEqual('invalid_selection',preview['partial_error'])
+            self.assertTrue(preview['search_stats']['ranking_fallback'])
+            self.assertEqual(['demo/pdf'],[row['full_name'] for row in preview['candidates']])
+            self.assertNotIn('invented/repo',str(preview))
 
     @patch('radar.model_recommend.scan', return_value={'items':[]})
     @patch('radar.model_recommend.recent_work', return_value={})
@@ -133,7 +137,7 @@ class ExpansionTests(unittest.TestCase):
         self.github = fixture
 
     def recommend(self, selections, limit=2):
-        def model(home,prompt,schema,model_id,effort):
+        def model(home,prompt,schema,model_id,effort,*,usage):
             if 'needs' in schema['properties']:
                 return self.plan
             self.assertNotIn('pushed_at',prompt)
@@ -192,11 +196,13 @@ class ExpansionTests(unittest.TestCase):
                 self.recommend([])
             self.assertEqual(raised.exception.code,error)
 
-    def test_reject_unsafe_expansion_before_any_github_request(self,*_):
+    def test_reject_unsafe_expansion_while_retaining_other_queries(self,*_):
         self.plan['needs'][0]['alternate_query']='https://private.test'
-        with self.assertRaises(RuntimeError):
-            self.recommend([])
-        self.assertEqual(self.requests,[])
+        result=self.recommend([['first']])
+        self.assertEqual(2,result['search_stats']['queries_attempted'])
+        self.assertEqual({'blocked':1},result['search_stats']['plan_rejections'])
+        self.assertNotIn('private.test',str(self.requests)+str(result))
+        self.assertTrue(result['candidates'])
 
     def test_bounded_pool_across_rounds(self,*_):
         self.hits=[[f'file{n}' for n in range(60)], ['other'], [f'new{n}' for n in range(30)]]

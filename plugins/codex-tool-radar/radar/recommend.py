@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .github import GitHub, GitHubError, metadata
-from .model_config import validate_min_stars
+from .model_config import ModelError, validate_min_stars
 from .history import recent_work, weighted_titles
 from . import rec_history, interests
 from .discovery import Discovery, channels
@@ -131,6 +131,8 @@ def recommend(home: Path, limit: int = 8, *, min_stars=0, work_days=7, repeat_da
     installed_paths = {(str((i.get('source') or {}).get('repo', '')).lower(), str((i.get('source') or {}).get('subpath', '')).strip('/')) for i in items if i.get('kind') == 'skill'}
     installed_project_repos = {str((i.get('source') or {}).get('repo', '')).lower() for i in items if i.get('kind') != 'skill'}
     github = GitHub()
+    if hasattr(github, 'configure'):
+        github.configure(home)
     started = time.monotonic()
     discovery = Discovery(state, result, blocked, installed_project_repos)
     queue = discovery.search(github,tasks,started+network_budget)
@@ -213,7 +215,10 @@ def recommend(home: Path, limit: int = 8, *, min_stars=0, work_days=7, repeat_da
                 result['candidates'].extend(repo_candidates[:max(1, min(4, (limit+3)//4))])
         except (GitHubError, ValueError, UnicodeError, KeyError) as exc:
             discovery.mark(name,'unverified','无法完整核实仓库文件。')
-            result['errors'].append({'repo':name,'code':'readme_unavailable','error':'候选源码核实失败：'+type(exc).__name__})
+            code = getattr(exc,'code',None)
+            if code not in ('github_rate_limit','github_auth'):
+                code = 'readme_unavailable'
+            result['errors'].append({'repo':name,'code':code,'error':'候选源码核实失败：'+type(exc).__name__})
             if len(result['candidates']) == before:
                 continue
         if len(result['candidates']) == before:
@@ -240,6 +245,18 @@ def recommend(home: Path, limit: int = 8, *, min_stars=0, work_days=7, repeat_da
         else:
             remaining.append(candidate)
     result['candidates'] = (diverse + remaining)[:limit]
+    if hasattr(github, 'save_quota'):
+        github.save_quota()
+    # Keep the last good report when GitHub blocked the entire run, but retain
+    # independently verified candidates from a partially completed check.
+    issues = {row.get('code') for row in result['errors']}
+    problem = next((key for key in ('github_auth','github_rate_limit') if key in issues), None)
+    if not stats['queries_succeeded'] and 'search_failed' in issues:
+        problem = problem or 'github_search'
+    if problem:
+        if not result['candidates']:
+            raise ModelError(problem)
+        result['partial_error'] = problem
     discovery.finish()
     result['elapsed_seconds'] = round(time.monotonic()-started, 2)
     return result
