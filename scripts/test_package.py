@@ -101,7 +101,10 @@ class ReleaseTests(unittest.TestCase):
         replace = Path.replace
 
         def locked_checksum(path, target):
-            if target == self.checksum:
+            # Windows TEMP can use a short alias while the packager resolves
+            # the full path. Match the original file, independent of spelling.
+            if target.name == package.CHECKSUM and target.samefile(self.checksum):
+                self.assertNotEqual(previous[0], self.archive.read_bytes())
                 raise PermissionError('locked checksum')
             return replace(path, target)
 
