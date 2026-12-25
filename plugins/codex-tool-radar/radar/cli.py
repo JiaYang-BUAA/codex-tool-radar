@@ -8,8 +8,10 @@ from pathlib import Path
 
 from .github import GitHub, search, valid_repo
 from .history import recent_work
-from . import rec_history, retry
+from . import batches, rec_history, retry
 from .inventory import scan
+from .installed import apply_sources, effective
+from .identity import InstalledIndex
 from .model_config import ModelError
 from .scheduler import load_settings, process_lock, tick
 from .state import atomic_json, read_json
@@ -35,10 +37,13 @@ def main(argv=None):
     context = subs.add_parser('context', help='Read local recent thread titles and actual tool-use evidence')
     context.add_argument('--days', type=int, help='Defaults to the configured recommendation window')
     context.add_argument('--limit', type=int, default=30)
+    diagnosis = subs.add_parser('diagnose', help='Analyze repeated work using recommendation settings (may use model credits)')
+    diagnosis.add_argument('--run-id', help=argparse.SUPPRESS)
     subs.add_parser('inventory', help='Inventory local skills, MCP configurations and cached plugins')
     rec = subs.add_parser('recommend', help='Recommend GitHub tools from recent local work')
     rec.add_argument('--run-id', help=argparse.SUPPRESS)
     rec.add_argument('--resume-id', help=argparse.SUPPRESS)
+    rec.add_argument('--next-batch',action='store_true',help=argparse.SUPPRESS)
     subs.add_parser('schedule-tick', help='Run due persistent schedule checks (internal task entrypoint)')
     discover = subs.add_parser('discover', help='Search GitHub using explicitly supplied generic keywords')
     discover.add_argument('--query', action='append', required=True)
@@ -46,6 +51,8 @@ def main(argv=None):
     updates = subs.add_parser('updates', help='Check known upstreams; never install or upgrade')
     updates.add_argument('--id', action='append', help='Only inspect selected inventory IDs')
     updates.add_argument('--limit', type=int, default=20)
+    updates.add_argument('--full', action='store_true', help='Check all supported sources in resumable batches')
+    updates.add_argument('--run-id', help=argparse.SUPPRESS)
     track = subs.add_parser('track', help='Register a verified GitHub origin in radar metadata')
     track.add_argument('--id', required=True)
     track.add_argument('--repo', required=True)
@@ -65,16 +72,33 @@ def main(argv=None):
             locks.enter_context(process_lock(state_dir / (args.command + '.lock')))
         if args.command == 'schedule-tick':
             result = tick(args.home, Path(__file__).resolve().parents[1])
+        elif args.command == 'diagnose':
+            # Share the usage writer lock with direct and scheduled recommendations.
+            with process_lock(args.home / 'tool-radar' / 'recommend.lock'):
+                run_id = args.run_id if args.run_id is not None else os.urandom(16).hex()
+                if not retry.valid_id(run_id):
+                    raise ValueError('Invalid diagnosis run ID')
+                from .ai_diagnosis import run_diagnosis
+                result = run_diagnosis(args.home, state_dir, load_settings(args.home), run_id)
         elif args.command == 'recommend':
             # Also protect direct CLI callers, beyond the scheduler/server run.lock.
             with process_lock(args.home / 'tool-radar' / 'recommend.lock'):
                 settings = load_settings(args.home)
                 count = settings['recommendation_count']
+                if args.next_batch and (not args.run_id or args.resume_id):
+                    raise ModelError('batch_expired')
                 if args.resume_id is not None and (not args.run_id or not retry.valid_id(args.resume_id)):
                     raise ModelError('resume_invalid')
                 attempt = retry.Attempt(state_dir, settings, args.run_id, args.resume_id) if args.run_id else None
+                if attempt and (args.next_batch or attempt.next_batch):
+                    attempt.next_batch = True
+                    if not attempt.previous or attempt.previous['stage'] == 'search':
+                        attempt.batch = batches.load(state_dir,settings)
                 if attempt and attempt.previous and attempt.previous['stage'] == 'saving':
                     result = attempt.previous['result']
+                    active = effective(args.home, scan(args.home, identity_only=True)['items'], state_dir)
+                    index = InstalledIndex(active)
+                    result['candidates'] = [r for r in result.get('candidates', []) if not index.matches(r)]
                 elif settings['use_codex_model']:
                     from .model_recommend import recommend_with_codex
                     result = recommend_with_codex(args.home, limit=count, settings=settings, state_dir=state_dir,
@@ -86,7 +110,8 @@ def main(argv=None):
                     if attempt:
                         attempt.stage('search')
                     result = recommend(args.home, limit=count, min_stars=settings['min_stars'],
-                                       state_dir=state_dir, **rec_history.windows(settings))
+                                       state_dir=state_dir, **rec_history.windows(settings),
+                                       **({'attempt':attempt,'settings':settings} if attempt else {}))
                 if attempt:
                     result['round_id'] = attempt.round_id
                     if not result.get('partial_error'):
@@ -97,31 +122,29 @@ def main(argv=None):
                 if not result.get('search_stats',{}).get('ranking_fallback'):
                     with process_lock(state_dir/'record.lock'):
                         rec_history.record_report(state_dir, result)
+                    if result.get('search_stats',{}).get('next_batch') and not result.get('candidates'):
+                        result['search_stats']['batch_empty'] = True
         elif args.command == 'context':
             days = args.days if args.days is not None else load_settings(args.home)['work_days']
             result = recent_work(args.home, days=max(1, min(days, 365)), limit=max(1, min(args.limit, 100)))
+            from .efficiency import diagnose
+            try:
+                active = effective(args.home,scan(args.home,identity_only=True)['items'],state_dir)
+                result['efficiency'] = diagnose(args.home,result,active,state_dir)
+            except (OSError, ValueError, RuntimeError):
+                # The optional installation overlay must not disable basic usage statistics.
+                result.setdefault('warnings',[]).append('本机工具信息暂不可读，未生成效率诊断。')
         elif args.command == 'record':
             repo = valid_repo(args.repo).lower()
             rec_history.feedback(state_dir, repo, args.feedback)
             result = {'recorded': repo, 'feedback': args.feedback}
         else:
-            config = read_json(state_dir / 'sources.json', {})
             inventory = scan(args.home)
-            for item in inventory['items']:
-                if item['id'] in config:
-                    entry = config[item['id']]
-                    item['source'] = {k: v for k, v in entry.items() if k not in ('version', 'installation_signature')}
-                    if entry.get('version') and entry.get('installation_signature'):
-                        try:
-                            unchanged = _signature(_local_tree(Path(item['path']))) == entry['installation_signature']
-                        except (ValueError, OSError):
-                            unchanged = False
-                        if unchanged:
-                            item['version'] = entry['version']
-                            item['version_evidence'] = 'explicit_version_with_unchanged_installation_fingerprint'
-                        else:
-                            item['version'] = None
-                            item['version_evidence'] = 'installation_changed_reverification_required'
+            if args.command in ('inventory', 'track'):
+                config = read_json(state_dir / 'sources.json', {})
+                apply_sources(inventory['items'], config)
+            else:
+                inventory['items'] = effective(args.home, inventory['items'], state_dir, identity_only=False)
             if args.command == 'inventory':
                 result = inventory
             elif args.command == 'track':
@@ -149,44 +172,52 @@ def main(argv=None):
                 github = GitHub()
                 github.configure(args.home)
                 locks.callback(github.save_quota)
+                blocked |= InstalledIndex(inventory['items']).whole_repos
                 result = search(github, args.query, inventory['items'], set(history),
                                 max(1, min(args.limit, 30)), excluded=blocked)
             else:
-                items = inventory['items']
+                items = [row for row in inventory['items'] if not row.get('managed_by')]
+                if args.full and args.id:
+                    p.error('Full check cannot select individual IDs')
                 if args.id:
                     missing = set(args.id) - {i['id'] for i in items}
                     if missing:
                         p.error('Unknown inventory ID')
                     items = [i for i in items if i['id'] in args.id]
-                # Rotate known sources by oldest attempt; a permanently failing source must not starve others.
-                checks = _cached_updates(state_dir / 'update-checks.json')
-                items = sorted(items, key=lambda i: (checks.get(i['id'], ''), i['id']))
-                selected, deferred, count = [], [], 0
-                for item in items:
-                    if item.get('source') and count >= max(1, args.limit):
-                        deferred.append(item['id'])
-                    else:
-                        selected.append(item)
-                        count += bool(item.get('source'))
                 baselines = read_json(state_dir / 'baselines.json', {})
                 github = GitHub()
                 github.configure(args.home)
                 locks.callback(github.save_quota)
-                result = check_updates(selected, github, baselines)
-                checked_at = datetime.now(timezone.utc).isoformat()
-                for row in result['results']:
-                    row['checked_at'] = checked_at
-                    row['checked_this_run'] = True
-                    checks[row['id']] = checked_at
-                atomic_json(state_dir / 'update-checks.json', checks)
-                baselines.update(result.pop('baselines', {}))
-                atomic_json(state_dir / 'baselines.json', baselines)
-                if not args.id:
-                    prior = _cached_updates(state_dir / 'reports' / 'updates.json')
-                    retained = [dict(row, checked_this_run=False) for row in prior.get('results', [])
-                                if row.get('id') in deferred]
-                    result['results'].extend(retained)
-                result['deferred_ids'] = deferred
+                checks = _cached_updates(state_dir / 'update-checks.json')
+                prior = _cached_updates(state_dir / 'reports' / 'updates.json') if not args.id else {}
+                if args.full:
+                    from .update_run import full_check
+                    result = full_check(state_dir,items,github,checks,baselines,prior,
+                                        limit=args.limit,run_id=args.run_id)
+                else:
+                    # Rotate known sources by oldest attempt; a permanently failing source must not starve others.
+                    items = sorted(items, key=lambda i: (checks.get(i['id'], ''), i['id']))
+                    selected, deferred, count = [], [], 0
+                    for item in items:
+                        if item.get('source') and count >= max(1, args.limit):
+                            deferred.append(item['id'])
+                        else:
+                            selected.append(item)
+                            count += bool(item.get('source'))
+                    result = check_updates(selected, github, baselines)
+                    checked_at = datetime.now(timezone.utc).isoformat()
+                    for row in result['results']:
+                        row['checked_at'] = checked_at
+                        row['checked_this_run'] = True
+                        checks[row['id']] = checked_at
+                    atomic_json(state_dir / 'update-checks.json', checks)
+                    baselines.update(result.pop('baselines', {}))
+                    atomic_json(state_dir / 'baselines.json', baselines)
+                    if not args.id:
+                        retained = [dict(row, checked_this_run=False) for row in prior.get('results', [])
+                                    if row.get('id') in deferred]
+                        result['results'].extend(retained)
+                    result['deferred_ids'] = deferred
                 result['inventory_warnings'] = inventory.get('warnings', [])
         if args.command != 'recommend':
             result['generated_at'] = datetime.now(timezone.utc).isoformat()

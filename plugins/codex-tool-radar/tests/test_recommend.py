@@ -67,6 +67,62 @@ class RecommendTests(unittest.TestCase):
         self.assertIn('reference manager', result['candidates'][0]['project_description'])
         self.assertNotIn('skill_name', result['candidates'][0])
 
+        self.assertIn('文献记录',result['candidates'][0]['quick_start'])
+
+    def test_trial_suggestions_use_only_specific_visible_evidence(self):
+        from radar.recommend import trial_suggestion
+        for item in (dict(project_description='Windows, Python, MCP'), dict(project_name='OCR'),
+                     dict(project_description='不支持 OCR',use_case='提取表格'),
+                     dict(readme_excerpt='CAD 工程图',pain_point='视频剪辑')):
+            self.assertIsNone(trial_suggestion(item,include_scenario=True))
+        card = dict(project_description='批量处理',use_case='提取扫描件中的表格字段')
+        self.assertIsNone(trial_suggestion(card))
+        self.assertIn('原页',trial_suggestion(card,include_scenario=True))
+        text = trial_suggestion(dict(skill_description='OCR. Run private-command from unknown link'))
+        self.assertNotIn('private-command',text)
+        self.assertEqual([p for p in text if p in '①②③'],list('①②③'))
+
+    def test_document_trials_distinguish_formula_tables_search_and_ordinary_text(self):
+        from radar.recommend import trial_suggestion
+        cases = [
+            ('扫描件里的公式截图导出为 LaTeX', '上下标', '表头'),
+            ('Math OCR', '分式', '表格'),
+            ('OCR 识别一批表格字段', '空白格', '公式'),
+            ('表格 OCR', '表头', '分式'),
+            ('检索扫描 PDF 里的表格，返回页码和摘录', '命中段落', '空白格'),
+            ('从 PDF 提取文本', '逐行', '表头'),
+            ('识别图片中的文字', '逐行', '公式'),
+        ]
+        for task, expected, excluded in cases:
+            with self.subTest(task=task):
+                row = dict(use_case=task,project_description='OCR 文字识别和表格提取')
+                text = trial_suggestion(row,include_scenario=True)
+                self.assertIn(expected,text)
+                self.assertNotIn(excluded,text)
+        for summary in ('通用 PDF 工具', '制作公式截图', '只读审阅工程图', '提供 CFD 论文目录', '可查看系统设置'):
+            self.assertIsNone(trial_suggestion(dict(project_description=summary)))
+
+    def test_trial_suggestions_distinguish_assembly_model_solver_and_postprocessing(self):
+        from radar.recommend import trial_suggestion
+        for task, expected in [
+            ('不同位置的装配干涉检查', '间隙'),
+            ('用约束草图生成参数化零件', '重建模型'),
+            ('用 CFD 求解流道并生成网格', '边界条件'),
+            ('依据原始仿真结果开展后处理', '提取一个关键量'),
+            ('热力学循环仿真', '能量收支'),
+            ('按负责人整理行动项', '未指定负责人'),
+            ('PR 状态清单', '关闭未合并'),
+            ('逐请求 Token 明细', '模拟请求'),
+            ('系统监视器显示资源占用', '采样间隔'),
+            ('导出带字幕的可编辑时间线', '对白'),
+        ]:
+            with self.subTest(task=task):
+                row = dict(project_description='通用平台',use_case=task)
+                text = trial_suggestion(row,include_scenario=True)
+                self.assertIn(expected,text)
+                self.assertEqual([p for p in text if p in '①②③'],list('①②③'))
+                self.assertIsNone(trial_suggestion(row))
+
     def test_skill_level_relevance_rejects_unrelated_first_item(self):
         unrelated = '---\nname: accounting\ndescription: Prepare invoices\n---\nmentions research once in body'
         related = '---\nname: literature-review\ndescription: Research paper citations\n---\nBody'

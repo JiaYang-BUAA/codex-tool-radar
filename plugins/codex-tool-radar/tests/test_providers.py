@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from radar.model_config import ModelError, MODEL_DEFAULTS, model_options
+from radar.model_config import ModelError, MODEL_DEFAULTS, model_options, planning_options
 from radar.model_recommend import _run_api, recommend_with_codex, PLAN_SCHEMA
 from radar.scheduler import load_settings, save_settings, run_action
 from radar.server import RadarServer
@@ -142,6 +142,49 @@ class Preferences(unittest.TestCase):
         self.assertEqual('desktop-test', self.save(model_provider='openai')['codex_model'])
         self.assertFalse(self.save(use_codex_model=False)['use_codex_model'])
         self.assertFalse(self.save()['use_codex_model'])
+
+    def test_planning_model_follows_primary_until_explicitly_overridden(self):
+        self.assertEqual(planning_options({}, self.home), ('gpt-6.2-sol','high'))
+        base = self.save(model_provider='openai', api_model='gpt-6.3-astra', reasoning_effort='max')
+        self.assertEqual(planning_options(base, self.home), ('gpt-6.3-astra','max'))
+        self.assertFalse(any('planning' in k for k in base))
+        chosen = self.save(api_planning_model='gpt-4.1', api_planning_effort='default')
+        self.assertEqual(planning_options(chosen, self.home), ('gpt-4.1','default'))
+        self.assertEqual((chosen['api_model'], chosen['reasoning_effort']), ('gpt-6.3-astra','max'))
+        self.assertEqual(planning_options(self.save(model_provider='codex'),self.home),
+                         ('gpt-6.2-sol','xhigh'))
+        custom = self.save(codex_planning_model='custom-model', codex_planning_effort='low')
+        self.assertEqual(planning_options(custom,self.home), ('custom-model','low'))
+        self.assertEqual(planning_options(self.save(model_provider='openai'),self.home), ('gpt-4.1','default'))
+        cleared = self.save(api_planning_model='', api_planning_effort='')
+        self.assertNotIn('api_planning_model',cleared)
+        self.assertNotIn('api_planning_effort',cleared)
+        self.assertEqual(cleared['codex_planning_model'],'custom-model')
+        self.assertEqual(planning_options(cleared,self.home),('gpt-6.3-astra','xhigh'))
+
+    def test_planning_catalog_change_preserves_custom_id_and_leaves_config_untouched(self):
+        cache = self.home/'models_cache.json'
+        atomic_json(cache, {'models':[{'visibility':'list','slug':'work-model',
+                                        'supported_reasoning_levels':[{'effort':'max'}]}]})
+        self.save(codex_model='primary',reasoning_effort='high',
+                  codex_planning_model='work-model',codex_planning_effort='max')
+        stored = self.config.read_bytes()
+        atomic_json(cache, {'models':[]})
+        settings = load_settings(self.home)
+        self.assertEqual(planning_options(settings,self.home),('work-model','xhigh'))
+        self.assertEqual(settings['reasoning_effort'],'high')
+        self.assertEqual(self.config.read_bytes(),stored)
+
+    def test_invalid_planning_pair_is_never_persisted(self):
+        original = self.save(api_planning_model='gpt-5.1-2026-01-01',api_planning_effort='none')
+        for patch in ({'api_planning_effort':'medium'}, {'api_planning_model':'new'},
+                      {'api_planning_model':'gpt-4.1','api_planning_effort':'high'},
+                      {'api_planning_model':'sk-private','api_planning_effort':'low'},
+                      {'codex_planning_model':'custom','codex_planning_effort':'max'},
+                      {'codex_planning_model':'','codex_planning_effort':'high'}):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                self.save(**patch)
+            self.assertEqual(load_settings(self.home),original)
 
     def test_star_setting_preserved_and_validated(self):
         self.assertEqual(load_settings(self.home)['min_stars'], 0)

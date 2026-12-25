@@ -4,9 +4,19 @@
 
 Discover GitHub projects based on recent Codex work. Review suggestions, copy an installation prompt for selected repositories, see which skills you use and check upstream changes. The interface is in Chinese.
 
+Edit the lookback period, project limit, model, reasoning effort and minimum Star count directly on **工作台**. Changes save automatically. The Star filter applies immediately to the displayed results. Each project shows how many times it has been recommended, just below its Star count. Changing these controls does not start a new recommendation run.
+
+New installs use **智能** (smart repeats). When matches are comparable, Tool Radar aims for about 70% first-time recommendations. A newer push, a different need or a **有用** (useful) vote can bring a project back. Existing preferences, including **不限制** (unrestricted), are preserved.
+
+Open **查看详情** for a workflow comparison, a small trial with acceptance checks, setup requirements and limitations where available. Expanding a card makes no model call. **换一批** reuses candidates for up to six hours without a new repository search. It still checks GitHub metadata and files. AI mode may use one more billable ranking call. Generate a fresh list after changing the work window or analysis settings. Windows protects the candidate queue with per-user DPAPI. Exact ranking inputs can reuse a decision for one hour. Previews do not count as recommendations.
+
+The **效率诊断** tab reviews repeated work across up to 30 conversations from the last 14 days. A manual review uses the same main model, reasoning effort and quota source as recommendations. The separate search planning model does not apply. With sufficient activity it makes at most one model request using filtered session titles, tool-use summaries, tool names and selected previous candidate descriptions. In local rules mode no model is called. Each review offers up to four suggestions and copyable trial prompts. Refreshing local statistics or opening the tab never starts a model request. Tool Radar favors related and complementary tools after at least three successful uses of an identified installation across two or more sessions. When no reliable installation or presence date is available, tracking starts at first observation.
+
+The **已安装** tab shows recent skill usage and tool counts. It lists enabled skills, plugins and MCP servers, plus some npm, pip, pipx, uv, Git, WinGet and desktop tools with verifiable GitHub origins. Search by name or repository, filter by type and copy an update prompt. Matching uses repository and tool directory, so installing one skill leaves its siblings eligible. The inventory refreshes on entry. Manual checks run in batches and can resume within 24 hours. Scheduled checks cover up to four eligible entries per run. A recorded attempt can still have an inconclusive result. Uninstalling a tool restores eligibility subject to your existing filters.
+
 ![Codex Tool Radar with sample data](docs/images/radar.png)
 
-AI analysis uses your Codex account by default. Generating recommendations can send filtered session titles, topic summaries, tool metadata and repository information to the selected model. OpenAI API usage is billed separately. Disabling AI uses local rules. GitHub searches still send search terms. Scheduled runs are off by default. Review a selected project before asking Codex to install it.
+AI analysis uses your Codex account by default. Generating recommendations can send filtered session titles, topic summaries, tool metadata and repository information to the selected model. OpenAI API usage is billed separately. Disabling AI uses local rules. GitHub searches still send search terms. Scheduled recommendations and third-party tool checks are off by default. Review a selected project before asking Codex to install it.
 
 **A GitHub token is optional.** Tool Radar can use your existing GitHub CLI sign-in or search public repositories anonymously. Open **调用记录 → GitHub API → 刷新额度** to check your search and core limits without calling a model. New AI runs check GitHub before starting paid analysis.
 
@@ -40,7 +50,11 @@ codex plugin list --marketplace jiayang-tool-radar --json
 
 ## Update or uninstall
 
-Turn off both schedules and wait for autosave before updating or removing the plugin. For managed ZIP installs, extract the new ZIP and run `update.cmd`. For legacy local installs, back up and extract over the original folder, run `update.cmd` and keep that folder. For Git installs, use `update.cmd` or run `codex plugin marketplace upgrade jiayang-tool-radar` followed by `codex plugin add codex-tool-radar@jiayang-tool-radar`.
+New Windows installations enable **工具雷达自动更新** on the first dashboard visit. The plugin checks the latest stable release every 24 hours and retains existing users’ preferences. Managed installations with a matching file receipt can update automatically. Other sources receive a notification only. This switch does not install or upgrade third-party recommendations.
+
+Version 1.0.0 includes runtime files added in 0.14.0. If an older updater flags the file list change, use the new package or your original marketplace for a manual upgrade.
+
+Turn off both schedules and automatic version updates. Wait for autosave before manually updating or removing the plugin. For managed ZIP installs, extract the new ZIP and run `update.cmd`. For legacy local installs, back up and extract over the original folder, run `update.cmd` and keep that folder. For Git installs, use `update.cmd` or run `codex plugin marketplace upgrade jiayang-tool-radar` followed by `codex plugin add codex-tool-radar@jiayang-tool-radar`.
 
 Run `uninstall.cmd` to remove this standalone plugin and keep local settings, history and the registered source. If Python is unavailable, use `codex plugin remove codex-tool-radar@jiayang-tool-radar` after disabling schedules. Before switching origins, inspect the registered marketplace and remove only the confirmed standalone source with `codex plugin marketplace remove jiayang-tool-radar`.
 

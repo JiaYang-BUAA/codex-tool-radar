@@ -257,6 +257,16 @@ class SchedulerTests(unittest.TestCase):
         save_settings(self.home,self.root,0,0,configure=configure,use_codex_model=False)
         self.assertFalse(load_settings(self.home)['use_codex_model'])
 
+    def test_planning_preserved_across_legacy_edits_without_reregistering(self):
+        def configure(home,root,enabled):
+            return {'registered':enabled}
+        settings = save_settings(self.home,self.root,6,24,configure=configure,
+                                 codex_planning_model='custom-planner',codex_planning_effort='low')['settings']
+        self.assertEqual(settings,load_settings(self.home))
+        save_settings(self.home,self.root,6,24,configure=lambda *a:self.fail('unnecessary task change'),work_days=30)
+        current = load_settings(self.home)
+        self.assertEqual(current,settings | {'work_days':30})
+
     def test_model_budget_and_failure_preserves_report(self):
         budgets=[]
         old={'recommendation_mode':'codex','recommendations':[{'name':'old'}]}

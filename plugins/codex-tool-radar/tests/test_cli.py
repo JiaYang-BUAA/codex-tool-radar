@@ -85,7 +85,13 @@ class CLITests(unittest.TestCase):
             root=Path(d)
             state=root/'state'
             output=state/'reports'/'updates.json'
-            items=[{'id':str(i),'kind':'skill','name':str(i),'path':d,'source':{'repo':'owner/tool'}} for i in range(4)]
+            items=[]
+            for i in range(4):
+                folder=root/'skills'/str(i)
+                folder.mkdir(parents=True)
+                (folder/'SKILL.md').write_text('test', encoding='utf-8')
+                items.append({'id':str(i),'kind':'skill','name':str(i),'path':str(folder),
+                              'source':{'repo':'owner/tool','subpath':str(i)}})
             selected=[]
             def checks(rows, github, baselines):
                 selected.append([r['id'] for r in rows])
@@ -126,6 +132,7 @@ class CLITests(unittest.TestCase):
             root = Path(d)
             state = root/'state'
             state.mkdir()
+            (root/'SKILL.md').write_text('sample',encoding='utf-8')
             baseline = {'item': {'upstream':'prior', 'local':'old'}}
             (state/'baselines.json').write_text(json.dumps(baseline),encoding='utf-8')
             items = [{'id':'item','kind':'skill','name':'x','path':str(root),'source':{'repo':'owner/tool'}}]

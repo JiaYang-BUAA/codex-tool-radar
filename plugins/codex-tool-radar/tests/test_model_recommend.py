@@ -8,6 +8,29 @@ from unittest.mock import patch
 from radar.model_recommend import recommend_with_codex, _run_model, _valid_query
 
 
+class PromptPackingTests(unittest.TestCase):
+    def test_roundtrip_preserves_evidence_and_candidate_order(self):
+        from radar.model_recommend import _ranking_data, _prompt_json
+        local = {'work_days':30,'work_titles':[{'title':'CAD','weight':2}],
+                 'topics':[{'id':'cad'}],
+                 'usage_evidence':[{'type':'skill_read','name':'表格','count':2}],
+                 'installed_tools':[{'kind':kind,'name':name} for kind,name in
+                                    [('skill','a'),('skill','a'),('mcp','b'),('skill','C')]]}
+        rows = [dict(candidate_id='org/'+str(i),pain_point='文档' if i%2 else 'CAD',
+                     matched_queries=['data tools'], readme_excerpt='X'*1400,
+                     stargazers_count=50+i,discovery_channels=['recent','tools']) for i in range(40)]
+        packed = json.loads(_prompt_json(_ranking_data(local, rows, ['example/one'])))
+        self.assertEqual(packed['already_selected'],['example/one'])
+        unpacked=packed['local_work']
+        unpacked['installed_tools']=[dict(kind=g['kind'],name=n) for g in unpacked['installed_tools'] for n in g['names']]
+        fields=unpacked.pop('usage_columns')
+        unpacked['usage_evidence']=[dict(zip(fields,r)) for r in unpacked['usage_evidence']]
+        self.assertEqual(unpacked,local)
+        for item in packed['candidates']:
+            item['pain_point']=packed['needs'][item.pop('need_id')]
+        self.assertEqual(packed['candidates'],rows)
+
+
 class GitHubFixture:
     def get(self,path):
         if path.startswith('/search/'):
@@ -56,6 +79,39 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(len(result['candidates']),limit)
         for bad in (0,31,True,'8'):
             with self.assertRaises(ValueError): recommend_with_codex(Path('unused'),limit=bad)
+
+    @patch('radar.model_recommend.GitHub',GitHubFixture)
+    @patch('radar.model_recommend.scan',return_value={'items':[]})
+    @patch('radar.model_recommend.recent_work',return_value={})
+    def test_same_ranking_pass_produces_bounded_grounded_detail_fields(self,*_):
+        start = '①准备一页公开 PDF\n②提取表格\n③核对表头、单位和空值'
+        selected = dict(candidate_id='demo/pdf',project_description='提取 PDF 表格。',use_case='将表格转成结构化数据。',
+                        reason='省去逐列复制操作。',existing_tools_comparison='保留人工抽检。',
+                        quick_start=start,requirements='',limitations='扫描件仍需验证。')
+        def model(home,prompt,schema,model_id,effort,*,usage):
+            if 'needs' in schema['properties']:
+                return {'needs':[dict(query='pdf table extraction',pain_point='重复提取表格')]}
+            item = schema['properties']['selected']['items']
+            self.assertEqual(set(item['required']),set(selected))
+            self.assertFalse(item['additionalProperties'])
+            for key in ('quick_start','requirements','limitations'):
+                self.assertEqual(item['properties'][key],{'type':'string'})
+                self.assertIn(key,prompt)
+            return {'selected':[selected],'omitted':[],'summary':'已核实项目说明。'}
+        with tempfile.TemporaryDirectory() as tmp, patch('radar.model_recommend._run_model',side_effect=model) as run:
+            row = recommend_with_codex(Path(tmp),limit=1)['candidates'][0]
+            self.assertEqual(run.call_count,2)
+            self.assertEqual(row['quick_start'],start)
+            self.assertEqual(row['limitations'],selected['limitations'])
+            self.assertNotIn('requirements',row)
+            self.assertNotIn('readme_excerpt',row)
+            selected.update(requirements='https://unsafe.test/private',limitations='x'*400,
+                            reason='private@example.test',quick_start='')
+            row = recommend_with_codex(Path(tmp),limit=1)['candidates'][0]
+            self.assertEqual(row['quick_start'],'')
+            self.assertNotIn('unsafe.test',row['requirements'])
+            self.assertNotIn('private@example.test',row['reason'])
+            self.assertLessEqual(len(row['limitations']),300)
 
     def test_queries_reject_paths_and_secrets(self):
         self.assertTrue(_valid_query('pdf table extraction'))

@@ -10,13 +10,16 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .model_config import RUN_TIMEOUT, key_path, validate_min_stars, MESSAGES, MODEL_DEFAULTS, ModelError, model_options, without_api_credentials
+from .model_config import (MESSAGES, MODEL_DEFAULTS, PLANNING_FIELDS, RUN_TIMEOUT, ModelError,
+                           key_path, model_options, planning_overrides, validate_min_stars, without_api_credentials)
 from .rec_history import windows
 from . import retry, diagnostics
 from .state import _replace, atomic_json, read_json
 
 INTERVALS = (0, 6, 12, 24, 72, 168)
-ACTIONS = ('context', 'inventory', 'discover', 'updates', 'recommend')
+ACTIONS = ('context', 'inventory', 'discover', 'updates', 'recommend', 'diagnose')
+# One extended model call plus local collection and worker startup.
+DIAGNOSIS_TIMEOUT = 10 * 60
 
 
 class BusyError(RuntimeError):
@@ -60,14 +63,32 @@ def process_lock(path):
         handle.close()
 
 
-def load_settings(home, *, warnings=None, catalog=None):
+def installed_market(home, root):
+    from . import __version__
+    from .self_update import MARKETS
+    if root is None or os.name != 'nt':
+        return None
+    path = Path(root).resolve()
+    market = path.parent.parent.name
+    if market in MARKETS and path == Path(home).resolve()/'plugins/cache'/market/'codex-tool-radar'/__version__:
+        return market
+    return None
+
+
+def load_settings(home, *, warnings=None, catalog=None, root=None):
     recovery = []
-    data = read_json(Path(home)/'tool-radar'/'settings.json', {}, warnings=recovery)
+    data = read_json(Path(home)/'tool-radar'/'settings.json', None, warnings=recovery)
+    # Before 0.12.4 an omitted switch meant OFF. Only a genuinely new installed
+    # panel proposes the default. CLI ticks always use committed preferences.
+    if data is None:
+        data = {'auto_update': root is not None and bool(installed_market(home, root)), 'repeat_days':-2}
     settings = {key: value if type(value := data.get(key, 0)) is int and value in INTERVALS else 0
                 for key in ('recommend_hours', 'updates_hours')}
     # A legacy scheduled check with no explicit choice must not start using credits.
     settings['use_codex_model'] = data.get('use_codex_model', not settings['recommend_hours']) is True
     settings.update(model_options(data, home, strict=False, catalog=catalog))
+    settings.update(planning_overrides(data, home, strict=False, catalog=catalog))
+    settings['auto_update'] = not recovery and data.get('auto_update') is True
     settings.update(windows(data))
     settings['min_stars'] = validate_min_stars(data.get('min_stars', 0))
     count = data.get('recommendation_count', 8)
@@ -139,12 +160,39 @@ exit 0
             'registered_at': now().isoformat()}
 
 
-def save_settings(home, root, recommend_hours, updates_hours, configure=None, use_codex_model=None, recommendation_count=None, min_stars=None, sealed_key=None, work_days=None, repeat_days=None, **model_fields):
-    if set(model_fields) - set(MODEL_DEFAULTS):
+def stale_service(home, root, info):
+    """An old open window must never redirect the schedule to a retired runtime."""
+    from . import __version__
+    if not isinstance(info,dict):
+        return False
+    market, version = info.get('market'), info.get('active_version')
+    if market not in ('jiayang-local','jiayang-tool-radar') or not isinstance(version,str):
+        return False
+    cached = Path(home).resolve()/'plugins/cache'/market/'codex-tool-radar'
+    if Path(root).resolve() != cached/__version__:
+        return False
+    try:
+        return (len(version.split('.')) == 3 and tuple(map(int,version.split('.'))) >
+                tuple(map(int,__version__.split('.'))))
+    except ValueError:
+        return False
+
+
+def needs_update_setup(home, root, settings, info):
+    return bool(settings and settings.get('auto_update') and installed_market(home, root)
+                and not stale_service(home, root, info)
+                and (not info.get('registered') or info.get('target') != _task_target(home, root)))
+
+
+def save_settings(home, root, recommend_hours, updates_hours, configure=None, use_codex_model=None, recommendation_count=None, min_stars=None, sealed_key=None, work_days=None, repeat_days=None, auto_update=None, _sync_updates=False, **model_fields):
+    planning_keys = {key for pair in PLANNING_FIELDS.values() for key in pair}
+    if set(model_fields) - set(MODEL_DEFAULTS) - planning_keys:
         raise ValueError('Unknown model preference')
     values = {'recommend_hours': recommend_hours, 'updates_hours': updates_hours}
     if any(type(v) is not int or v not in INTERVALS for v in values.values()):
         raise ValueError('Unsupported interval')
+    if auto_update is not None and type(auto_update) is not bool:
+        raise ValueError('Invalid self-update setting')
     if use_codex_model is not None and type(use_codex_model) is not bool:
         raise ValueError('Model setting must be a boolean')
     if recommendation_count is not None and (type(recommendation_count) is not int or not 1 <= recommendation_count <= 30):
@@ -152,13 +200,24 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
     state = Path(home)/'tool-radar'
     with process_lock(state/'settings.lock'):
         try:
-            previous = load_settings(home)
+            previous = load_settings(home, root=root if _sync_updates else None)
         except ValueError:
             # Only a complete, explicit replacement can repair lost settings.
             if use_codex_model is None or recommendation_count is None:
                 raise
             previous = {}
+        if _sync_updates:
+            # Never apply the settings from a stale panel over a newer user's choice.
+            info = read_json(state/'schedule-info.json', {})
+            if not needs_update_setup(home, root, previous, info):
+                return {'settings': previous, 'scheduler': info}
+            recommend_hours, updates_hours = previous['recommend_hours'], previous['updates_hours']
+            values.update(recommend_hours=recommend_hours, updates_hours=updates_hours)
         values.update(model_options(previous | model_fields, home, strict='reasoning_effort' in model_fields))
+        # An old UI or a change to unrelated settings must preserve both providers.
+        values.update({k:previous[k] for k in planning_keys if k in previous and k not in model_fields})
+        values.update(planning_overrides(model_fields, home))
+        values['auto_update'] = previous.get('auto_update', False) if auto_update is None else auto_update
         periods = {'work_days':work_days, 'repeat_days':repeat_days}
         values.update(windows(previous | {k:v for k,v in periods.items() if v is not None}))
         values['min_stars'] = validate_min_stars(previous.get('min_stars', 0) if min_stars is None else min_stars)
@@ -181,8 +240,10 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
             info = read_json(info_path, {'registered': False}, warnings=recovery)
         except (ValueError, OSError):
             info = {}
-        enabled = bool(recommend_hours or updates_hours)
-        was_enabled = bool(previous.get('recommend_hours') or previous.get('updates_hours'))
+        if stale_service(home, root, info):
+            raise BusyError('工具雷达已升级，请重新打开后再保存设置。')
+        enabled = bool(recommend_hours or updates_hours or values.get('auto_update'))
+        was_enabled = info.get('registered') is True
         target = _task_target(home, root) if enabled or was_enabled else None
         update_task = (previous.get('recommend_hours') != recommend_hours
                        or previous.get('updates_hours') != updates_hours
@@ -191,6 +252,12 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
 
         def register(active):
             result = (configure or configure_windows_task)(home, root, active)
+            market = installed_market(home, root)
+            if market:
+                from . import __version__
+                result = {**result, 'active_version':__version__, 'market':market}
+            elif 'active_version' in info:
+                result = {**result, 'active_version':info['active_version'], 'market':info.get('market')}
             return {**result, 'target': target} if active else result
 
         if update_task:
@@ -205,7 +272,11 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
                 else:
                     path.unlink(missing_ok=True)
             try:
-                atomic_json(state/'settings.json', values)
+                if not _sync_updates:
+                    atomic_json(state/'settings.json', values)
+                elif not (state/'settings.json').exists():
+                    # Keep other defaults dynamic, e.g. the Codex model catalog.
+                    atomic_json(state/'settings.json', {'auto_update': True, 'repeat_days':previous['repeat_days']})
             except (OSError, ValueError):
                 if sealed_key is not None:
                     if old_key is None:
@@ -254,8 +325,12 @@ def _read_runs(state, instant):
 
 
 def run_action(home, root, action, query=None, runner=subprocess.run, *, scheduled_at=None,
-               run_id=None, resume_id=None):
+               run_id=None, resume_id=None, next_batch=False):
     if action not in ACTIONS: raise ValueError('Unknown action')
+    if action == 'diagnose' and (query is not None or scheduled_at is not None or next_batch is not False):
+        raise ValueError('Diagnosis requires an explicit manual request without a search query')
+    if next_batch and (action != 'recommend' or resume_id or scheduled_at is not None):
+        raise ValueError('Cannot switch batches for this action')
     if resume_id is not None and (action != 'recommend' or scheduled_at is not None or not retry.valid_id(resume_id)):
         raise ModelError('resume_invalid')
     home, root = Path(home), Path(root)
@@ -270,6 +345,10 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
             prior = entry.get('deferred_at') or entry.get('started_at')
             if not hours or (prior and (instant - datetime.fromisoformat(prior)).total_seconds() < hours * 3600):
                 return None
+        if next_batch:
+            from . import batches
+            if not batches.info(state,load_settings(home))['available']:
+                raise ModelError('batch_expired')
         if resume_id is not None:
             prior = retry.status(state, runs.get(action), load_settings(home))
             if not prior or prior.get('resume_id') != resume_id:
@@ -279,10 +358,11 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
             if previous_errors:
                 runs[diagnostics.KEY] = previous_errors
         runs[action] = {'started_at': instant.isoformat(), 'status': 'running'}
-        if action == 'recommend':
-            run_id = run_id or os.urandom(16).hex()
+        if action in ('recommend', 'diagnose') or (action == 'updates' and scheduled_at is None):
+            if run_id is None:
+                run_id = os.urandom(16).hex()
             if not retry.valid_id(run_id):
-                raise ValueError('Invalid recommendation ID')
+                raise ValueError('Invalid run ID')
             runs[action]['run_id'] = run_id
             if resume_id:
                 runs[action]['resume_source'] = resume_id
@@ -290,36 +370,58 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
         executable = Path(sys.executable)
         if executable.name.lower() == 'pythonw.exe': executable = executable.with_name('python.exe')
         command = [str(executable), '-X', 'utf8', str(root/'scripts'/'radar.py'), '--home', str(home), action]
-        if action == 'recommend':
+        if action in ('recommend', 'diagnose'):
             command.extend(['--run-id', run_id])
             if resume_id is not None:
                 command.extend(['--resume-id', resume_id])
+            if next_batch:
+                command.append('--next-batch')
         if action == 'discover': command.extend(['--query', query, '--limit', '12'])
-        if action == 'updates': command.extend(['--limit', '4'])
+        if action == 'updates':
+            if scheduled_at is None:
+                command.extend(['--full','--run-id',run_id])
+            command.extend(['--limit', '4'])
         if action == 'context': command.extend(['--days', '14', '--limit', '30'])
         try:
-            # At most three model passes plus bounded GitHub verification.
-            # Keep the outer budget above the model adapter's own bounded timeout.
+            # Only recommendation and explicit diagnosis may need provider credentials.
+            model_action = action in ('recommend', 'diagnose')
+            timeout = {'recommend': RUN_TIMEOUT, 'diagnose': DIAGNOSIS_TIMEOUT}.get(action, 360)
             options = {'capture_output': True, 'text': True, 'encoding': 'utf-8',
-                       'timeout': RUN_TIMEOUT if action == 'recommend' else 360, 'cwd': str(root)}
-            if action != 'recommend':
+                       'timeout': timeout, 'cwd': str(root)}
+            if not model_action:
                 options['env'] = without_api_credentials()
             if os.name == 'nt': options['creationflags'] = subprocess.CREATE_NO_WINDOW
             process = runner(command, **options)
             if process.returncode:
-                err = diagnostics.decode_error(process.stderr) if action == 'recommend' else None
+                err = diagnostics.decode_error(process.stderr) if model_action else None
                 if err:
                     raise err
                 raise RuntimeError('Check process failed')
             report = json.loads(process.stdout)
             if not isinstance(report, dict): raise ValueError('Invalid report')
+            if action == 'diagnose':
+                if report.get('partial_error'):
+                    code = report['partial_error']
+                    raise ModelError(code if isinstance(code, str) and code in MESSAGES else 'diagnosis_failed')
+                if (report.get('mode') not in ('rules','codex','openai') or not isinstance(report.get('items'),list)
+                        or len(report['items']) > 4 or not all(isinstance(item,dict) for item in report['items'])):
+                    raise ModelError('invalid_diagnosis')
             partial_network = diagnostics.network(report.pop('partial_network', None))
             report.setdefault('generated_at', now().isoformat())
             if action == 'recommend' and report.get('partial_error') and report.get('search_stats',{}).get('ranking_fallback'):
                 runs[action]['ranking_preview'] = True
                 atomic_json(state/'reports'/'ranking-preview.json', dict(report, preview_id=run_id), backup=False)
             else:
-                atomic_json(state/'reports'/(action+'.json'), report)
+                stats = report.get('search_stats',{})
+                empty_batch = action == 'recommend' and (stats.get('batch_empty') is True or
+                                                       (stats.get('next_batch') and not report.get('candidates')))
+                if empty_batch:
+                    stats['batch_empty'] = True
+                if not empty_batch:
+                    atomic_json(state/'reports'/(action+'.json'), report)
+                if action == 'recommend':
+                    from . import batches
+                    batches.commit(state,report.get('round_id'),preserve_report=empty_batch)
             runs[action].update(status='completed', completed_at=now().isoformat())
             if action == 'recommend':
                 code = report.get('partial_error')
@@ -331,10 +433,13 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
             return report
         except Exception as exc:
             runs[action].update(status='failed', completed_at=now().isoformat())
-            if action == 'recommend':
-                runs[action]['stage'] = retry.progress(state, run_id)
+            if action in ('recommend', 'diagnose'):
+                if action == 'recommend':
+                    runs[action]['stage'] = retry.progress(state, run_id)
                 if isinstance(exc, subprocess.TimeoutExpired):
-                    exc = ModelError('run_timeout')
+                    exc = ModelError('diagnosis_timeout' if action == 'diagnose' else 'run_timeout')
+                elif action == 'diagnose' and not isinstance(exc, ModelError):
+                    exc = ModelError('diagnosis_failed')
                 if isinstance(exc, ModelError):
                     runs[action]['error_code'] = exc.code
                     runs[action].update(diagnostics.network(getattr(exc, 'network', None)))
@@ -362,6 +467,12 @@ def tick(home, root, runner=subprocess.run, clock=None):
                     return {'status': 'busy', 'actions': completed}
                 except RuntimeError:
                     completed.append({'action': action, 'status': 'failed'})
+            # Give the installer its own tick and the full Windows execution budget.
+            if settings.get('auto_update') and not completed:
+                from .self_update import check_due
+                status = check_due(home, Path(root), clock or now())
+                if status:
+                    completed.append({'action':'self_update', 'status':status})
             return {'status': 'checked', 'actions': completed}
     except BusyError:
         return {'status': 'busy', 'actions': []}

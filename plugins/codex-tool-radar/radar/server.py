@@ -4,13 +4,15 @@ import base64
 from datetime import datetime, timezone
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 import threading
 from . import __version__ as VERSION
-from .model_config import API_EFFORTS, EFFORTS, PROVIDERS, ModelError, api_models, codex_catalog, key_status
-from . import diagnostics, interests, rec_history, retry, usage
+from .model_config import API_EFFORTS, EFFORTS, PLANNING_FIELDS, PROVIDERS, ModelError, api_models, codex_catalog, key_status
+from . import batches, diagnostics, interests, rec_history, retry, usage
+from .installed import InventoryCache, current_updates
 from .key_store import Exchange, github_token_path, save_github_token
 from .scheduler import process_lock, ACTIONS, BusyError, load_settings, read_json, run_action, save_settings
 
@@ -20,11 +22,11 @@ LEGACY_URIS = ('ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html',
                'ui://tool-radar/0.6.0/app.html', 'ui://tool-radar/0.6.1/app.html',
                'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html', 'ui://tool-radar/0.7.1/app.html', 'ui://tool-radar/0.7.2/app.html', 'ui://tool-radar/0.8.0/app.html', 'ui://tool-radar/0.8.1/app.html', 'ui://tool-radar/0.8.2/app.html', 'ui://tool-radar/0.8.3/app.html')
 LEGACY_URIS += ('ui://tool-radar/0.9.0/app.html', 'ui://tool-radar/0.9.1/app.html', 'ui://tool-radar/0.9.2/app.html', 'ui://tool-radar/0.9.3/app.html', 'ui://tool-radar/0.9.4/app.html', 'ui://tool-radar/0.9.5/app.html', 'ui://tool-radar/0.9.6/app.html')
-LEGACY_URIS += ('ui://tool-radar/0.9.7/app.html', 'ui://tool-radar/0.10.0/app.html', 'ui://tool-radar/0.10.1/app.html', 'ui://tool-radar/0.10.2/app.html')
+LEGACY_URIS += ('ui://tool-radar/0.9.7/app.html', 'ui://tool-radar/0.10.0/app.html', 'ui://tool-radar/0.10.1/app.html', 'ui://tool-radar/0.10.2/app.html', 'ui://tool-radar/0.10.3/app.html', 'ui://tool-radar/0.11.0/app.html', 'ui://tool-radar/0.11.1/app.html', 'ui://tool-radar/0.11.2/app.html', 'ui://tool-radar/0.12.0/app.html', 'ui://tool-radar/0.12.1/app.html', 'ui://tool-radar/0.12.2/app.html', 'ui://tool-radar/0.12.3/app.html', 'ui://tool-radar/0.12.4/app.html', 'ui://tool-radar/0.12.5/app.html', 'ui://tool-radar/0.13.0/app.html', 'ui://tool-radar/0.13.1/app.html', 'ui://tool-radar/0.14.0/app.html')
 URI = f'ui://tool-radar/{VERSION}/app.html'
 MIME = 'text/html;profile=mcp-app'
 PANEL_LOG_LIMIT = 1024
-REPORT_NAMES = {'context': '使用统计', 'inventory': '本地工具', 'discover': '搜索',
+REPORT_NAMES = {'diagnose': '效率诊断', 'context': '使用统计', 'inventory': '本地工具', 'discover': '搜索',
                 'updates': '更新检查', 'recommend': '推荐'}
 REPORT_LISTS = {'context': 'usage_evidence', 'inventory': 'items', 'discover': 'candidates',
                 'updates': 'results', 'recommend': 'candidates'}
@@ -64,10 +66,13 @@ def panel_quota(quota):
     return view
 
 
-def panel_report(action, report):
+def panel_report(action, report, installed=None):
     """Keep the full local report on disk. Only pass dashboard fields to the iframe."""
     if report is None:
         return None
+    if action == 'diagnose':
+        from .ai_diagnosis import panel
+        return panel(report)
     key = REPORT_LISTS[action]
     rows = report.get(key, [])
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
@@ -79,26 +84,53 @@ def panel_report(action, report):
         fields = ('generated_at', 'days', 'window_start', 'coverage')
         result = {k: report[k] for k in fields if k in report}
         result[key] = [row for row in rows if row.get('type') == 'skill_read']
+        if 'efficiency' in report:
+            from .efficiency import panel
+            result['efficiency'] = panel(report['efficiency'])
         return result
     if action == 'updates':
         fields = ('id', 'kind', 'name', 'status', 'installed_version', 'upstream_version',
                   'checked_this_run', 'error_type')
+        compact = []
+        for row in rows:
+            entry = {k:row[k] for k in fields if k in row}
+            token = row.get('installation_id')
+            if isinstance(token,str) and re.fullmatch('[a-f0-9]{24}', token):
+                entry['installation_id'] = token
+            url = row.get('repository')
+            if (isinstance(url, str) and re.fullmatch(r'https://github\.com/[a-zA-Z0-9-]{1,39}/[a-zA-Z0-9_.-]{1,100}', url)
+                    and url.rsplit('/',1)[-1] not in ('.','..')
+                    and not re.search(r'(?i)gh[pousr]_|github_pat_|(?:/|^)sk-',url)):
+                entry['repository'] = url
+            compact.append(entry)
         return {'generated_at': report.get('generated_at'),
-                'deferred_ids': report.get('deferred_ids', []),
-                key: [{k: row[k] for k in fields if k in row} for row in rows]}
+                'deferred_ids': report.get('deferred_ids', []), key: compact}
     if action == 'recommend':
         # The full audit can contain README excerpts and intermediate ranking data.
         # The panel only needs final cards, counters and compact decision records.
         fields = ('generated_at', 'work_days', 'recommendation_mode', 'model', 'reasoning_effort',
-                  'requested_limit', 'repeat_days', 'min_stars', 'summary', 'search_stats')
+                  'planning_model', 'planning_effort', 'requested_limit', 'elapsed_seconds', 'repeat_days', 'min_stars', 'summary', 'search_stats')
         result = {k: report[k] for k in fields if k in report}
         if report.get('partial_error'):
             result['partial_error'] = True
         card_fields = ('full_name', 'html_url', 'project_name', 'project_url', 'project_description',
                        'skill_name', 'skill_url', 'skill_description', 'description', 'stargazers_count',
                        'is_collection', 'collection_repository', 'reason', 'use_case',
-                       'existing_tools_comparison', 'discovery_channels', 'ranking_fallback')
-        result[key] = [{k: row[k] for k in card_fields if k in row} for row in rows]
+                       'existing_tools_comparison', 'quick_start', 'requirements', 'limitations',
+                       'discovery_channels', 'ranking_fallback')
+        result[key] = [{k:row[k] for k in card_fields if k in row} for row in rows
+                       if installed is None or not installed.matches(row)]
+        if rows and not result[key]:
+            result['all_installed'] = True
+        # Old reports stay untouched. Offer a local trial only for final cards, never previews.
+        stats = report.get('search_stats')
+        if result[key] and not (isinstance(stats,dict) and stats.get('ranking_fallback')):
+            from .recommend import trial_suggestion
+            for card in result[key]:
+                if 'quick_start' not in card and not card.get('ranking_fallback'):
+                    trial = trial_suggestion(card, include_scenario=report.get('recommendation_mode')!='rules')
+                    if trial:
+                        card['quick_start'] = trial
         if isinstance(report.get('errors'), list):
             result['errors'] = [{'code': e.get('code')} for e in report['errors'] if isinstance(e, dict)]
         log = report.get('discovery_log')
@@ -130,7 +162,8 @@ def tools():
     settings = tool('radar_settings', '保存工具雷达推荐与定期检查设置',
                     {**{key: {'type': 'integer', 'enum': [0, 6, 12, 24, 72, 168]}
                         for key in ('recommend_hours', 'updates_hours')},
-                     'use_codex_model': {'type': 'boolean', 'description': '使用所选模型生成推荐。'},
+                     'auto_update': {'type':'boolean'},
+                     'use_codex_model': {'type': 'boolean', 'description': '使用所选模型生成推荐和手动效率诊断。'},
                      'model_provider': {'type': 'string', 'enum': list(PROVIDERS)},
                      'reasoning_effort': {'type': 'string', 'enum': list(EFFORTS)},
                      'codex_model': {'type': 'string', 'minLength': 1, 'maxLength': 100},
@@ -144,6 +177,10 @@ def tools():
                      'recommendation_count': {'type': 'integer', 'minimum': 1, 'maximum': 30, 'description': '每次最多推荐数量；未提供则保留原设置，默认8。'}},
                     ['recommend_hours', 'updates_hours'])
     settings['annotations']['readOnlyHint'] = False
+    props = settings['inputSchema']['properties']
+    for model_key, effort_key in PLANNING_FIELDS.values():
+        props[model_key] = {'type':'string', 'maxLength':100}
+        props[effort_key] = {'type':'string', 'enum':['', *EFFORTS]}
     topics = tool('radar_interests', '调整工具雷达长期关注方向', {
         'modes': {'type': 'object', 'minProperties': 1, 'additionalProperties': False,
                   'properties': {k: {'type': 'string', 'enum': list(interests.MODES)}
@@ -152,7 +189,9 @@ def tools():
     topics['annotations']['readOnlyHint'] = False
     history = tool('radar_history', '读取工具雷达推荐历史', {
         'offset':{'type':'integer','minimum':0}, 'limit':{'type':'integer','minimum':1,'maximum':50},
-        'filter':{'type':'string','enum':['all','dismissed']}})
+        'filter':{'type':'string','enum':['all','dismissed']},
+        'sort':{'type':'string','enum':['time','count','stars']},
+        'direction':{'type':'string','enum':['desc','asc']}})
     feedback = tool('radar_feedback', '记录工具推荐偏好', {
         'repo':{'type':'string'}, 'dismissed':{'type':'boolean'}, 'useful':{'type':'boolean'}}, ['repo','dismissed'])
     feedback['annotations']['readOnlyHint'] = False
@@ -170,13 +209,19 @@ def tools():
     token['annotations']['idempotentHint'] = False
     public = tool('radar_key_public', '获取本次保存所需的加密公钥', {
         'purpose':{'type':'string', 'enum':['openai','github']}})
+    sync = tool('radar_sync_updates', '按已保存的选择配置雷达版本检查任务')
+    sync['annotations']['readOnlyHint'] = False
+    pause = tool('radar_pause_updates', '暂停本轮检查更新', {'job_id':{'type':'string','pattern':'^[0-9a-f]{32}$'}}, ['job_id'])
+    pause['annotations']['readOnlyHint'] = False
     return [opening, tool('radar_snapshot', '读取工具雷达上次结果'), settings,
-            tool('radar_run', '运行工具雷达只读检查',
+            tool('radar_installed', '读取已安装的工具', {'refresh': {'type':'boolean'}}),
+            tool('radar_run', '运行工具雷达检查，生成推荐和效率诊断可能消耗所选模型额度',
                  {'action': {'type': 'string', 'enum': list(ACTIONS)},
                   'resume_id': {'type':'string','pattern':'^[a-f0-9]{32}$'},
+                  'next_batch': {'type':'boolean'},
                   'query': {'type': 'string', 'maxLength': 200}}, ['action']),
             tool('radar_job', '读取工具雷达检查进度', {'job_id': {'type': 'string'}}, ['job_id']),
-            public, history, feedback, models, topics, probe, quota, token]
+            public, history, feedback, models, topics, probe, quota, token, sync, pause]
 
 
 class RadarServer:
@@ -184,6 +229,7 @@ class RadarServer:
         self.home = Path(home or os.environ.get('CODEX_HOME') or Path.home()/'.codex')
         self.root = Path(root or Path(__file__).resolve().parents[1])
         self.report_dir = self.home/'tool-radar'/'reports'
+        self.installed = InventoryCache(self.home)
         self.jobs = {}
         self.lock = threading.Lock()
         self.executor = None
@@ -238,18 +284,22 @@ class RadarServer:
         return {'github_token_saved':sealed is not None, 'github_quota':None}
 
     def snapshot(self):
+        inventory, installed = self.installed.read()
         reports, warnings = {}, []
+        round_id = None
         for action in ACTIONS:
             path = self.report_dir / (action + '.json')
             try:
                 report = read_json(path, None, warnings=warnings, max_bytes=20_000_000)
-                reports[action] = panel_report(action, report)
+                reports[action] = panel_report(action, report, installed)
+                if action == 'recommend' and report:
+                    round_id = report.get('round_id')
             except (OSError, ValueError, RecursionError):
                 reports[action] = None
                 warnings.append(f'{REPORT_NAMES[action]}记录暂时无法读取，请重新运行该项。')
         catalog = codex_catalog(self.home)
         try:
-            settings = load_settings(self.home, warnings=warnings, catalog=catalog)
+            settings = load_settings(self.home, warnings=warnings, catalog=catalog, root=self.root)
         except (OSError, ValueError):
             settings = None
             warnings.append('设置读取失败，请检查本机设置文件后刷新。')
@@ -274,14 +324,23 @@ class RadarServer:
                         and isinstance(preview.get('search_stats'), dict)
                         and preview['search_stats'].get('ranking_fallback') is True
                         and isinstance(preview.get('candidates'), list) and preview['candidates']):
-                    reports['recommend'] = panel_report('recommend', preview)
+                    reports['recommend'] = panel_report('recommend', preview, installed)
             except (OSError, ValueError, RecursionError):
                 pass
         failures = diagnostics.public(runs)
         runs.pop(diagnostics.KEY, None)
         schedule_info['last_runs'] = runs
+        from .self_update import summary as update_summary
+        schedule_info['self_update'] = update_summary(directory)
+        from .scheduler import needs_update_setup, stale_service
+        if stale_service(self.home,self.root,schedule_info):
+            schedule_info['error'] = '工具雷达已升级，请重新打开后再修改设置。'
+        elif needs_update_setup(self.home, self.root, settings, schedule_info):
+            schedule_info['setup_updates'] = True
         try:
-            dismissed = rec_history.dismissed(rec_history.stored(directory, warnings))
+            records = rec_history.stored(directory, warnings)
+            dismissed = rec_history.dismissed(records)
+            rec_history.card_counts(directory, reports.get('recommend'), records, round_id=round_id)
         except (ValueError, OSError):
             dismissed = []
             warnings.append('推荐历史暂时无法读取，请检查本地记录。')
@@ -290,10 +349,16 @@ class RadarServer:
         except (ValueError, OSError):
             topics = []
             warnings.append('长期关注方向暂时无法读取，请检查本地记录。')
-        return {'reports': reports, 'settings': settings, 'scheduler': schedule_info, 'interests': topics,
+        from .ai_diagnosis import run_status
+        diagnosis = run_status(directory, runs.get('diagnose'))
+        coverage = current_updates(reports.get('updates'),inventory['items']) if installed is not None else {}
+        return {'batch': batches.info(directory,settings,round_id),
+                'update_coverage':coverage, 'update_progress':self._update_progress(runs.get('updates')),
+                'installed': inventory, 'reports': reports, 'settings': settings, 'scheduler': schedule_info, 'interests': topics,
                 'recommendation_run': self._status(directory, runs.get('recommend'), settings),
                 'recommendation_failures': failures,
-                'usage_runs': usage.history(directory, warnings, active=runs.get('recommend')),
+                'diagnosis_run':diagnosis,
+                'usage_runs':usage.history(directory, warnings, active=runs.get('recommend'), diagnosis=diagnosis),
                 'dismissed_repos':dismissed,
                 'codex_models': list(catalog), 'effort_options': {'openai': API_EFFORTS, 'codex': catalog},
                 **key_status(self.home),
@@ -318,9 +383,29 @@ class RadarServer:
         except (OSError, ValueError):
             return None
 
-    def start(self, action, query=None, resume_id=None):
+    def _update_progress(self, run=None):
+        from .update_run import update_progress
+        data = update_progress(self.report_dir.parent)
+        if data.get('status') == 'running':
+            if not isinstance(run,dict):
+                try:
+                    run = read_json(self.report_dir.parent/'schedule-runs.json',{}).get('updates')
+                except (OSError, ValueError):
+                    run = None
+            try:
+                age = (datetime.now(timezone.utc)-datetime.fromisoformat(run['started_at'])).total_seconds()
+                live = run.get('run_id')==data['run_id'] and run.get('status')=='running' and -60 <= age < 420
+            except (TypeError,KeyError,ValueError):
+                live = False
+            if not live:
+                data['status'] = 'paused'
+        return data
+
+    def start(self, action, query=None, resume_id=None, next_batch=False):
         if action not in ACTIONS:
             raise ValueError('Unknown action')
+        if type(next_batch) is not bool or (next_batch and (action != 'recommend' or resume_id is not None)):
+            raise ValueError('Invalid next batch request')
         if resume_id is not None and (action != 'recommend' or not retry.valid_id(resume_id)):
             raise ValueError('Invalid resume ID')
         if action == 'discover':
@@ -344,17 +429,27 @@ class RadarServer:
                 self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='radar')
             ident = os.urandom(16).hex()
             self.jobs[ident] = {'job_id': ident, 'action': action, 'status': 'queued', 'created_at': stamp()}
-        self.executor.submit(self._run, ident, action, query, resume_id)
+        self.executor.submit(self._run, ident, action, query, resume_id, next_batch)
         return {'job_id': ident, 'status': 'queued', 'action': action}
 
-    def _run(self, ident, action, query, resume_id=None):
+    def _run(self, ident, action, query, resume_id=None, next_batch=False):
         with self.lock:
             self.jobs[ident]['status'] = 'running'
         try:
             result = run_action(self.home, self.root, action, query, runner=self.runner,
-                                run_id=ident, resume_id=resume_id)
+                                run_id=ident, resume_id=resume_id, next_batch=next_batch)
+            if action in ('updates', 'recommend', 'inventory'):
+                self.installed.read(refresh=True)
+            panel = panel_report(action, result)
+            if action == 'recommend':
+                directory = self.report_dir.parent
+                try:
+                    rec_history.card_counts(directory, panel, rec_history.stored(directory),
+                                            round_id=result.get('round_id'))
+                except (OSError, ValueError):
+                    pass  # Missing counts cannot invalidate a completed run.
             with self.lock:
-                self.jobs[ident].update(status='completed', result=panel_report(action, result), completed_at=stamp())
+                self.jobs[ident].update(status='completed', result=panel, completed_at=stamp())
         except ModelError as exc:
             with self.lock:
                 self.jobs[ident].update(status='failed', error=str(exc), completed_at=stamp())
@@ -370,6 +465,21 @@ class RadarServer:
         with self.lock:
             if ident not in self.jobs: raise ValueError('Unknown job ID')
             job = dict(self.jobs[ident])
+        if job['action'] == 'updates':
+            progress = self._update_progress()
+            if progress.get('run_id') == ident:
+                job['update_progress'] = progress
+        if job['action'] == 'diagnose':
+            from .ai_diagnosis import run_status
+            directory = self.report_dir.parent
+            job['usage_runs'] = usage.history(directory, diagnosis={'run_id':ident, 'status':job['status']})
+            if job['status'] in ('running','failed'):
+                try:
+                    current = run_status(directory, read_json(directory/'schedule-runs.json',{}).get('diagnose'))
+                except (OSError, ValueError):
+                    current = None
+                if current and current.get('run_id') == ident and current['status'] == job['status']:
+                    job.update(current)
         if job['action'] == 'recommend':
             job['usage_runs'] = usage.history(self.report_dir.parent, active={'run_id':ident, 'status':job['status']})
         if job['action'] == 'recommend' and job['status'] in ('running','failed'):
@@ -438,8 +548,14 @@ class RadarServer:
                 directory = self.report_dir.parent
                 with process_lock(directory/'interests.lock'):
                     result = {'interests': interests.save_interests(directory, modes)}
+            elif name == 'radar_installed':
+                refresh = args.get('refresh', False)
+                if type(refresh) is not bool:
+                    raise ValueError('Invalid refresh option')
+                result, _ = self.installed.read(refresh)
             elif name == 'radar_history':
-                result = rec_history.page(self.report_dir.parent, **args)
+                _, index = self.installed.read()
+                result = rec_history.page(self.report_dir.parent, installed=index, **args)
             elif name == 'radar_feedback':
                 if (type(args['dismissed']) is not bool or type(args.get('useful', False)) is not bool
                         or ('useful' in args and args['dismissed'])):
@@ -461,8 +577,19 @@ class RadarServer:
             elif name == 'radar_run':
                 if 'resume_id' in args and not retry.valid_id(args['resume_id']):
                     raise ValueError('Invalid resume ID')
-                result = self.start(args['action'], args.get('query'), args.get('resume_id'))
+                result = self.start(args['action'], args.get('query'), args.get('resume_id'), args.get('next_batch',False))
+            elif name == 'radar_pause_updates':
+                from .update_run import pause_updates
+                if not retry.valid_id(args['job_id']):
+                    raise ValueError('Invalid job ID')
+                result = {'paused':pause_updates(self.report_dir.parent,args['job_id'])}
+            elif name == 'radar_sync_updates':
+                synced = save_settings(self.home, self.root, 0, 0, _sync_updates=True)
+                result = {'auto_update':synced['settings']['auto_update'],
+                          'registered':synced['scheduler'].get('registered') is True}
             elif name == 'radar_settings':
+                if 'auto_update' in args and type(args['auto_update']) is not bool:
+                    raise ValueError('Invalid version update switch')
                 if 'use_codex_model' in args and type(args['use_codex_model']) is not bool:
                     raise ValueError('Model setting must be boolean')
                 if 'recommendation_count' in args and (type(args['recommendation_count']) is not int or not 1 <= args['recommendation_count'] <= 30):
@@ -483,6 +610,10 @@ class RadarServer:
             else: result = self.job(args['job_id'])
             if name in ('radar_settings','radar_interests','radar_feedback'):
                 result['recommendation_run'] = self.recommendation_status()
+                try:
+                    result['batch'] = batches.info(self.report_dir.parent,result.get('settings') or load_settings(self.home))
+                except (OSError,ValueError):
+                    result['batch'] = {'available':False,'remaining':0}
             return {'content': [{'type': 'text', 'text': spec['title']}], 'structuredContent': result}
         raise LookupError('Method not found')
 

@@ -1,10 +1,11 @@
 """Local repository history shared by all three recommendation modes."""
 from datetime import datetime, timedelta, timezone
-import re
 
+from .identity import candidate_target, repository_key as _repo
 from .state import atomic_json, read_json
 
-REPEAT_DAYS = (0, 7, 30, 90, -1)
+SMART = -2
+REPEAT_DAYS = (SMART, 0, 7, 30, 90, -1)
 
 
 def windows(values):
@@ -15,13 +16,6 @@ def windows(values):
     if type(repeat) is not int or repeat not in REPEAT_DAYS:
         raise ValueError('Invalid repeat period')
     return {'work_days': work, 'repeat_days': repeat}
-
-
-def _repo(value):
-    if (isinstance(value, str) and re.fullmatch(r'[a-zA-Z0-9_.-]{1,100}/[a-zA-Z0-9_.-]{1,100}', value)
-            and not any(part in ('.', '..') for part in value.split('/'))):
-        return value.lower()
-    return None
 
 
 def _time(value):
@@ -71,48 +65,124 @@ def _backfill_counts(state, records, reports):
         records[repo]['times_recommended'] = sum(t <= last for t in stamps) if last else 0
 
 
+def match_terms(queries):
+    # Retain only public search vocabulary, never work titles, prompts or generated reasons.
+    if not isinstance(queries, list):
+        return []
+    generic = {'agent','agents','tools','tool','skill','skills','automation','github','python','mcp'}
+    return sorted({term for query in queries[:10] if isinstance(query,str)
+                   for term in query.lower().split() if term.isascii() and term.isalpha()
+                   and 3 <= len(term) <= 24 and term not in generic})[:24]
+
+
+def repeat_signal(record, repo, queries, recent=False, *, now=None):
+    if not record or not record.get('times_recommended'):
+        return 0, 'new'
+    last = _time(record.get('at'))
+    pushed = _time(repo.get('pushed_at'))
+    old = _time(record.get('pushed_at'))
+    terms = match_terms(queries)
+    prior = record.get('match_terms')
+    if last and pushed and pushed > last and (not old or pushed > old):
+        return 0, 'updated'
+    if recent and terms and isinstance(prior,list) and prior and not set(terms).intersection(prior):
+        return 0, 'different_need'
+    if record.get('feedback') == 'accepted':
+        return 0, 'useful'
+    count = record.get('times_recommended')
+    penalty = 1 if type(count) is not int or count < 2 else 2 if count <= 3 else 4
+    if last and (now or datetime.now(timezone.utc)) - last >= timedelta(days=30):
+        penalty = max(0, penalty-2)
+    return penalty, 'seen'
+
+
 def _merge(records, report):
     """Only final selections count. Do not store prompts, work titles or README excerpts."""
     stamp = _time(report.get('generated_at'))
     rows = report.get('candidates')
     if not stamp or not isinstance(rows, list):
         return
+    # Several tools from a single repository still count as one recommendation.
+    # Keep their exact targets together so a partial install cannot badge them all.
+    grouped = {}
     for row in rows:
-        if not isinstance(row, dict):
-            continue
-        name = row.get('full_name')
-        repo = _repo(name)
-        if not repo:
-            continue
+        if isinstance(row, dict) and (repo := _repo(row.get('full_name'))):
+            grouped.setdefault(repo, []).append(row)
+    for repo, candidates in grouped.items():
         old = records.get(repo, {})
         last = _time(old.get('at'))
-        if last and last >= stamp:
+        if last and last > stamp:
             continue
+        targets = [candidate_target(candidate) for candidate in candidates]
+        if last == stamp:
+            # Backfill older history from the retained report without recounting.
+            old.setdefault('targets', targets)
+            continue
+        row = candidates[0]
+        name = row['full_name']
         stars = row.get('stargazers_count')
         same_round = bool(report.get('round_id')) and old.get('round_id') == report['round_id']
         records[repo] = {**old, 'feedback':old.get('feedback', 'shown'), 'at':stamp.isoformat(),
-                         'round_id':report.get('round_id'),
+                         'round_id':report.get('round_id'), 'targets':targets,
+                         'pushed_at':str(row.get('pushed_at') or '')[:40],
+                         'match_terms':match_terms(row.get('matched_queries')),
                          'times_recommended':old.get('times_recommended', 0) + (0 if same_round else 1),
                          'full_name':name, 'project_name':str(row.get('project_name') or name.split('/')[1])[:150],
                          'project_description':str(row.get('project_description') or row.get('description') or '')[:500],
                          'stargazers_count':stars if type(stars) is int and stars >= 0 else None}
 
 
-def history(state):
-    records = stored(state)
+def _read_report(state, name):
+    try:
+        return read_json(state/'reports'/name, {}, max_bytes=20_000_000)
+    except (OSError, ValueError):
+        return {}
+
+
+def _preview(report):
+    stats = report.get('search_stats')
+    return isinstance(stats, dict) and stats.get('ranking_fallback') is True
+
+
+def _include_reports(state, records, reports):
     # Older releases kept only the current report and its backup. Import on read,
     # then persist both on the next successful recommendation or feedback change.
-    reports = []
-    for name in ('recommend.json.bak', 'recommend.json'):
-        try:
-            report = read_json(state/'reports'/name, {}, max_bytes=20_000_000)
-        except (OSError, ValueError):
-            continue
-        reports.append(report)
+    reports = [report for report in reports if not _preview(report)]
     _backfill_counts(state, records, reports)
     for report in reports:
         _merge(records, report)
     return records
+
+
+def history(state):
+    records = stored(state)
+    reports = [_read_report(state, name) for name in ('recommend.json.bak', 'recommend.json')]
+    return _include_reports(state, records, reports)
+
+
+def card_counts(state, report, records, *, round_id=None):
+    """Annotate visible final cards from the same per-repository counts as history."""
+    if not isinstance(report, dict) or _preview(report):
+        return
+    rows = [row for row in report.get('candidates', []) if isinstance(row, dict) and not row.get('ranking_fallback')]
+    keys = {_repo(row.get('full_name')) for row in rows} - {None}
+    stamp = _time(report.get('generated_at'))
+    counts = {key: dict(records.get(key, {})) for key in keys}
+    def up_to_date(item):
+        count = item.get('times_recommended')
+        last = _time(item.get('at'))
+        return type(count) is int and count > 0 and (not stamp or (last and last >= stamp))
+
+    if not all(map(up_to_date, counts.values())):
+        # Current installations have already committed the count before publishing
+        # the report. Only legacy or recovered history needs the backup report.
+        previous = _read_report(state, 'recommend.json.bak')
+        current = dict(report, candidates=rows, round_id=round_id or report.get('round_id'))
+        _include_reports(state, counts, [previous, current])
+    for row in rows:
+        count = counts.get(_repo(row.get('full_name')), {}).get('times_recommended')
+        if type(count) is int and count > 0:
+            row['times_recommended'] = count
 
 
 def excluded(records, days, *, now=None):
@@ -120,7 +190,7 @@ def excluded(records, days, *, now=None):
     blocked = set(dismissed(records))
     if days == -1:
         return set(records)
-    if days:
+    if days > 0:
         cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=days)
         blocked.update(name for name, item in records.items() if (t := _time(item.get('at'))) and t > cutoff)
     return blocked
@@ -169,14 +239,28 @@ def feedback(state, name, value, *, existing_only=False):
     return {'dismissed_repos':dismissed(records), 'feedback':record.get('feedback')}
 
 
-def page(state, offset=0, limit=30, filter='all'):
+def page(state, offset=0, limit=30, filter='all', sort='time', direction='desc', installed=None):
     if (type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 50
-            or filter not in ('all','dismissed')):
+            or filter not in ('all','dismissed') or sort not in ('time','count','stars')
+            or direction not in ('desc','asc')):
         raise ValueError('Invalid history page')
     entries = [(name, item) for name, item in history(state).items()
                if filter == 'all' or item.get('feedback') == 'rejected']
     earliest = datetime.min.replace(tzinfo=timezone.utc)
+    # Sort the entire filtered collection before paging. Newest first breaks numeric ties.
+    entries.sort(key=lambda pair: pair[0])
     entries.sort(key=lambda pair: _time(pair[1].get('at')) or earliest, reverse=True)
+    def order(pair):
+        row = pair[1]
+        if sort == 'time':
+            stamp = _time(row.get('at'))
+            value = (stamp - earliest).total_seconds() if stamp else None
+        else:
+            value = row.get('times_recommended' if sort == 'count' else 'stargazers_count')
+            if type(value) is not int or value < (1 if sort == 'count' else 0):
+                value = None
+        return (value is None, 0 if value is None else (-value if direction == 'desc' else value))
+    entries.sort(key=order)
     items = []
     for repo, item in entries[offset:offset+limit]:
         name = item.get('full_name')
@@ -188,4 +272,9 @@ def page(state, offset=0, limit=30, filter='all'):
                       'project_url':'https://github.com/'+name, 'stargazers_count':item.get('stargazers_count'),
                       'times_recommended':item.get('times_recommended') or None,
                       'at':stamp.isoformat() if stamp else None, 'feedback':item.get('feedback','shown')})
+        if installed is not None:
+            targets = item.get('targets', [item])
+            items[-1]['installed'] = bool(isinstance(targets, list) and targets and all(
+                isinstance(target, dict) and installed.matches({**target, 'full_name':name})
+                for target in targets))
     return {'items':items,'total':len(entries)}

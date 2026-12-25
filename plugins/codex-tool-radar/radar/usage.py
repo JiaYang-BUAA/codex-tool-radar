@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
+import time
 
 from . import retry
 from .model_config import PROVIDERS, valid_id
@@ -9,8 +10,12 @@ from .pricing import estimate_usd
 from .state import atomic_json, read_json
 
 FILE = 'model-usage.json'
+# Older services reject unknown stages and can erase the entire ledger on their
+# next write. Keep their file readable while both versions may still be open.
+DIAGNOSIS_FILE = 'diagnosis-usage.json'
 LIMIT = 20
 STAGES = ('planning', 'ranking', 'extra_ranking')
+VALID_STAGES = (*STAGES, 'diagnosis')
 STATES = ('running', 'completed', 'failed', 'interrupted')
 COUNTS = ('input_tokens', 'cached_input_tokens', 'cache_write_tokens',
           'output_tokens', 'reasoning_tokens', 'total_tokens')
@@ -74,7 +79,7 @@ def _public(run, active):
             status = 'interrupted'
     calls = []
     for row in run['calls']:
-        if (not isinstance(row, dict) or row.get('stage') not in STAGES
+        if (not isinstance(row, dict) or row.get('stage') not in VALID_STAGES
                 or row.get('status') not in STATES or not valid_id(row.get('model'))):
             raise ValueError('Invalid usage entry')
         price = row.get('estimated_usd')
@@ -85,20 +90,36 @@ def _public(run, active):
             state = 'interrupted'
         calls.append(dict(at=_stamp(row.get('at')).isoformat(), model=row['model'], stage=row['stage'],
                           status=state, estimated_usd=price, **{k:_count(row.get(k)) for k in COUNTS}))
+        elapsed = row.get('elapsed_seconds')
+        if type(elapsed) in (int,float) and 0 <= elapsed <= retry.STALE_AFTER:
+            calls[-1]['elapsed_seconds'] = elapsed
     return dict(run_id=run['run_id'], provider=run['provider'], model=run['model'],
                 started_at=started.isoformat(), status=status, calls=calls)
 
 
-def history(directory, warnings=None, *, active=None):
+def _entries(directory, filename, warnings=None, active=None):
     try:
-        runs = read_json(directory/FILE, {}, warnings=warnings, max_bytes=128_000).get('runs', [])
+        runs = read_json(directory/filename, {}, warnings=warnings, max_bytes=128_000).get('runs', [])
         if not isinstance(runs, list):
             raise ValueError('Invalid usage history')
-        return [_public(run, active) for run in runs[:LIMIT]]
+        records = [_public(run, active) for run in runs[:LIMIT]]
+        for run in records:
+            if len(run['calls']) > (1 if filename == DIAGNOSIS_FILE else 3) or any(
+                    (r['stage'] == 'diagnosis') != (filename == DIAGNOSIS_FILE) for r in run['calls']):
+                raise ValueError('Unexpected metering stage')
+        return records
     except (ValueError, OSError, TypeError, OverflowError):
         if warnings is not None:
             warnings.append('模型用量记录暂时无法读取。')
         return []
+
+
+def history(directory, warnings=None, *, active=None, diagnosis=None):
+    previous = _entries(directory, FILE, warnings, active)
+    other = _entries(directory, DIAGNOSIS_FILE, warnings, diagnosis)
+    if not other:
+        return previous
+    return sorted(previous + other, key=lambda r:_stamp(r['started_at']), reverse=True)[:LIMIT]
 
 
 class UsageRun:
@@ -111,7 +132,7 @@ class UsageRun:
 
     def _save(self):
         if self.previous is None:
-            self.previous = history(self.directory)[:LIMIT-1]
+            self.previous = _entries(self.directory, self.filename)[:LIMIT-1]
             # A new writer has the exclusive lock. An older writer cannot still be active.
             for run in self.previous:
                 if run['status'] == 'running':
@@ -120,7 +141,7 @@ class UsageRun:
                         if row['status'] == 'running':
                             row['status'] = 'interrupted'
         try:
-            atomic_json(self.directory/FILE, {'runs':[self.run, *self.previous]}, backup=False)
+            atomic_json(self.directory/self.filename, {'runs':[self.run, *self.previous]}, backup=False)
         except OSError:
             pass  # Metering must never cause an already paid request to be repeated.
 
@@ -134,8 +155,10 @@ class UsageRun:
             self._save()
 
     @contextmanager
-    def call(self, stage):
+    def call(self, stage, model=None):
         self.stage = stage
+        self.filename = DIAGNOSIS_FILE if stage == 'diagnosis' else FILE
+        self.call_model = model or self.run["model"]
         self.current = None
         success = False
         try:
@@ -144,11 +167,13 @@ class UsageRun:
         finally:
             if self.current is not None:
                 self.current['status'] = 'completed' if success else 'failed'
+                self.current['elapsed_seconds'] = round(time.monotonic()-self.started, 3)
                 self._save()
 
     def start(self):
         # Only after provider preflight. No call for a missing key, CLI or a cached plan.
-        self.current = dict(at=_now().isoformat(), model=self.run['model'], stage=self.stage, status='running')
+        self.started = time.monotonic()
+        self.current = dict(at=_now().isoformat(), model=self.call_model, stage=self.stage, status='running')
         self.run['calls'].append(self.current)
         self._save()
 

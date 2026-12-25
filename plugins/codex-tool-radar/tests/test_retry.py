@@ -152,6 +152,69 @@ class Attempts(unittest.TestCase):
         self.failure('resume_invalid',run['resume_id'])
         self.assertEqual(3,len(self.commands))
 
+    def test_same_context_reuses_plan_only_and_change_invalidates_it(self):
+        self.answers = [plan(), selected('first'), selected('second'), plan(), selected('third')]
+        self.searches = [['first'], ['second'], ['third']]
+        first = self.execute()
+        self.assertNotIn('plan_reused', first['search_stats'])
+        saved = (self.state/retry.PLAN_CACHE).read_text()
+        self.assertNotIn('private-planning-detail', saved)
+        self.assertNotIn('sk-test-only', saved)
+        self.assertNotIn('pdf analysis', saved)
+        other = self.execute()
+        self.assertTrue(other['search_stats']['plan_reused'])
+        self.assertEqual(other['candidates'][0]['full_name'], 'org/second')
+        self.assertEqual(self.fake_hosts, ['plan', 'rank', 'rank'])
+        self.assertEqual(len(self.github_calls), 4)
+        with patch('radar.model_recommend.recent_work',return_value={'usage_evidence':[{'type':'skill_read','name':'unmapped','count':1}]}):
+            changed = self.execute()
+        self.assertNotIn('plan_reused', changed['search_stats'])
+        self.assertEqual(self.fake_hosts, ['plan','rank','rank','plan','rank'])
+        self.assertEqual(changed['candidates'][0]['full_name'],'org/third')
+
+    def test_work_plan_miss_on_identity_change_corruption_or_expiry(self):
+        stub = type('Identity', (), {'fingerprint':'profile'})()
+        key = retry.plan_key(stub, 'prompt', {}, 'role', 'test', 'high')
+        terms = plan()['needs']
+        with patch.object(retry.time,'time',return_value=1234):
+            retry.store_plan(self.state,key,terms)
+            self.assertEqual(terms,retry.cached_plan(self.state,key))
+            for change in [('different',{},'role','test','high'), ('prompt',{},'role','other','high'),
+                           ('prompt',{},'role','test','max'), ('prompt',{'type':'object'},'role','test','high')]:
+                self.assertIsNone(retry.cached_plan(self.state,retry.plan_key(stub,*change)))
+        with patch.object(retry.time,'time',return_value=1234+retry.TTL):
+            self.assertIsNone(retry.cached_plan(self.state,key))
+        atomic_json(self.state/retry.PLAN_CACHE, {'data':'wrong!'}, backup=False)
+        self.assertIsNone(retry.cached_plan(self.state,key))
+
+    def test_no_reuse_of_failed_plan_or_unranked_shortlist(self):
+        self.answers = [plan(), ModelError('api_timeout'), plan(), selected('ok')]
+        self.searches = [['test'], ['ok']]
+        self.preview('api_timeout')
+        self.assertFalse((self.state/retry.PLAN_CACHE).is_file())
+        self.execute()
+        self.assertEqual(self.fake_hosts,['plan','rank','plan','rank'])
+
+    def test_independent_planning_model_and_usage(self):
+        cfg=load_settings(self.home)
+        cfg.update(api_planning_model='gpt-6.2-sol', api_planning_effort='high')
+        atomic_json(self.state/'settings.json',cfg)
+        self.searches=[['ok']]
+        seen=[]
+        def answer(prompt,schema,model,effort,*,usage,**kw):
+            seen.append((model,effort))
+            usage.start()
+            usage.capture({'usage':{'input_tokens':100,'cached_input_tokens':0,'output_tokens':30}})
+            return plan() if 'needs' in schema['properties'] else selected('ok')
+        with patch('radar.model_recommend._run_api', side_effect=answer):
+            result = self.execute()
+        self.assertEqual(seen,[('gpt-6.2-sol','high'),('gpt-6.3-astra','max')])
+        self.assertEqual(result['planning_model'],'gpt-6.2-sol')
+        self.assertEqual(result['planning_effort'],'high')
+        calls=self.server.snapshot()['usage_runs'][0]['calls']
+        self.assertEqual([c['model'] for c in calls],[x[0] for x in seen])
+        self.assertNotEqual(calls[0]['estimated_usd'],calls[1]['estimated_usd'])
+
     def test_cached_repository_count_survives_ranking_resume(self):
         self.answers = [plan(), ModelError('api_network'), selected('test')]
         self.searches = [['test']]

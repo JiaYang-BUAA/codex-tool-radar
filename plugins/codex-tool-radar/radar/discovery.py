@@ -65,6 +65,53 @@ def channels(recent, profile, *, trending=True):
     return list(tasks.values())
 
 
+def interleave(items):
+    # Weighted round robin, then diversify by query within each source.
+    buckets = defaultdict(lambda:defaultdict(list))
+    for item in items:
+        for source in item['channels']:
+            buckets[source][item['queries'][0]].append(item)
+    queues = {}
+    for source,groups in buckets.items():
+        queues[source] = deque(row for items in zip_longest(*groups.values()) for row in items if row)
+    order = ('recent','long_term','trending','tools','recent','long_term','trending','recent')
+    queue, seen = [], set()
+    while any(queues.values()):
+        for source in order:
+            rows = queues.get(source)
+            while rows:
+                item = rows.popleft()
+                key = item['repo']['full_name'].lower()
+                if key not in seen:
+                    queue.append(item)
+                    seen.add(key)
+                    break
+    return queue
+
+
+def prefer_new(items, score, *, fraction=0.7):
+    """A soft share for fresh hits. Every item stays eligible, including changed projects."""
+    new, seen, cool = deque(), [], []
+    for pos, row in enumerate(items):
+        penalty, novelty = score(row)
+        if novelty == 'new':
+            new.append(row)
+        elif penalty >= 4:
+            cool.append(row)  # Repeated, unchanged hits stay available if the pool runs short.
+        else:
+            seen.append((pos + penalty * 4, pos, row))
+    known = deque(row for _,_,row in sorted(seen))
+    ordered = []
+    fresh = 0
+    while new or known:
+        if new and (not known or fresh < round((len(ordered)+1) * fraction)):
+            ordered.append(new.popleft())
+            fresh += 1
+        else:
+            ordered.append(known.popleft())
+    return ordered + cool
+
+
 class Discovery:
     """One instance per recommendation. Keep only public evidence in the trace."""
     def __init__(self, state, result, blocked, installed):
@@ -73,6 +120,10 @@ class Discovery:
         self.blocked = blocked
         self.installed = installed
         self.entries = {}
+        self.reserves = []
+        self.records = {}
+        self.batch = None
+        self.recent_misses = {}
         self.at = datetime.now(timezone.utc)
         self.samples = {}
         try:
@@ -101,7 +152,44 @@ class Discovery:
     def mark(self,name,stage,reason):
         self.entries[name.lower()].update(stage=stage,reason=reason)
 
+    def prepare(self, records, batch=None):
+        self.records = records
+        self.batch = batch
+        if self.result.get('repeat_days') != -2:
+            return
+        # Only rotate out recurrent misses when both previous decisions and queries agree.
+        from .rec_history import _read_report
+        earlier = _read_report(self.state, 'recommend.json.bak')
+        latest = _read_report(self.state, 'recommend.json')
+        def misses(report):
+            log = report.get('discovery_log')
+            return {r['repo'].lower():(r.get('reason'),r.get('queries'),r.get('revision'))
+                    for r in log if isinstance(r,dict) and isinstance(r.get('repo'),str)
+                    and r.get('stage')=='not_selected'} if isinstance(log,list) else {}
+        old = misses(earlier)
+        self.recent_misses = {k:v for k,v in misses(latest).items() if old.get(k)==v and v[2]}
+
+    def prioritize(self, queue):
+        if self.result.get('repeat_days') == -2:
+            from .rec_history import repeat_signal
+            def score(item):
+                name = item['repo']['full_name'].lower()
+                return repeat_signal(self.records.get(name), item['repo'], item['queries'],
+                                     'recent' in item['channels'], now=self.at)
+            def unchanged_miss(item):
+                name = item['repo']['full_name'].lower()
+                miss = self.recent_misses.get(name)
+                return bool(miss and miss[1] == self.entries[name].get('queries')
+                            and miss[2] == item['repo'].get('pushed_at'))
+            queue = prefer_new(sorted(queue,key=unchanged_miss),score)
+        self.reserves.extend(queue)
+        return queue
+
     def search(self,github,tasks,deadline):
+        if self.batch is not None:
+            from .batches import take
+            github.deadline = deadline
+            return self.prioritize(take(self, self.batch))
         stats = self.result['search_stats']
         stats['rounds'] += 1
         github.deadline = deadline
@@ -164,6 +252,8 @@ class Discovery:
                     if key not in grouped:
                         trend = self.growth(key,stars)
                         entry.update(trend)
+                        if isinstance(repo.get('pushed_at'), str):
+                            entry['revision'] = repo['pushed_at'][:40]
                         grouped[key] = dict(repo=repo,queries=[],channels=entry['channels'],pain=pain,
                                             score=0,trend=trend)
                     item = grouped[key]
@@ -176,27 +266,9 @@ class Discovery:
                     quality = min(5,math.log10(max(1,stars))) if type(stars) is int else 0
                     score = 4*overlap + 4/(1+rank/5) + .6*quality + .5*active + min(3,math.log10(1+max(0,delta)))
                     item['score'] = max(item['score'],score)
-        # Weighted round robin, then diversify by query within each source.
-        buckets = defaultdict(lambda:defaultdict(list))
-        for item in sorted(grouped.values(),key=lambda i:i['score']+min(2,len(i['queries'])-1),reverse=True):
-            for source in item['channels']:
-                buckets[source][item['queries'][0]].append(item)
-        queues = {}
-        for source,groups in buckets.items():
-            queues[source] = deque(row for items in zip_longest(*groups.values()) for row in items if row)
-        order = ('recent','long_term','trending','tools','recent','long_term','trending','recent')
-        queue, seen = [], set()
-        while any(queues.values()):
-            for source in order:
-                rows = queues.get(source)
-                while rows:
-                    item = rows.popleft()
-                    key = item['repo']['full_name'].lower()
-                    if key not in seen:
-                        queue.append(item)
-                        seen.add(key)
-                        break
-        return queue
+        ranked = sorted(grouped.values(),key=lambda i:i['score']+min(2,len(i['queries'])-1),reverse=True)
+        queue = interleave(ranked)
+        return self.prioritize(queue)
 
     def finish(self, *, before_samples=None):
         for item in self.result['candidates']:

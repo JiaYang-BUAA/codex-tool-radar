@@ -121,6 +121,69 @@ class PolicyTests(unittest.TestCase):
         rec_history.record_report(self.state,self.report(1,'a/b'))
         self.assertEqual(rec_history.history(self.state)['a/b']['times_recommended'],3)
 
+    def test_card_counts_do_not_read_reports_or_recount_a_saved_round(self):
+        first = dict(self.report(3, 'A/B'), round_id='same')
+        rec_history.record_report(self.state, first)
+        rec_history.record_report(self.state, dict(self.report(2, 'a/b'), round_id='same'))
+        report = dict(self.report(1, 'a/b', 'A/B', 'other/new'), round_id='next')
+        rec_history.record_report(self.state, report)
+        original = self.path.read_bytes()
+        records = rec_history.stored(self.state)
+        with patch.object(rec_history, 'read_json', side_effect=AssertionError('redundant read')):
+            for _ in range(2):
+                rec_history.card_counts(self.state, report, records)
+                self.assertEqual([row['times_recommended'] for row in report['candidates']], [2,2,1])
+        self.assertEqual(original, self.path.read_bytes())
+        self.assertEqual(records, rec_history.stored(self.state))
+
+    def test_card_counts_reuse_current_report_for_legacy_history(self):
+        atomic_json(self.path, {'a/b':{'at':self.stamp(4)}})
+        atomic_json(self.path, {'a/b':{'at':self.stamp(3)}, 'c/d':{'at':self.stamp(2),'times_recommended':'bad'}})
+        path = self.state/'reports/recommend.json'
+        atomic_json(path, self.report(3,'A/B','c/d','C/D','x/y'))
+        report = self.report(2,'a/b','C/D','X/Y','p/q')
+        atomic_json(path, report)
+        records = rec_history.stored(self.state)
+        with patch.object(rec_history, 'read_json', wraps=rec_history.read_json) as reads:
+            rec_history.card_counts(self.state, report, records)
+            self.assertNotIn(path, [call.args[0] for call in reads.call_args_list])
+        counts = {row['full_name'].lower():row['times_recommended'] for row in report['candidates']}
+        self.assertEqual(counts, {'a/b':3,'c/d':2,'x/y':2,'p/q':1})
+        self.assertEqual(counts, {k:v['times_recommended'] for k,v in rec_history.history(self.state).items()})
+        self.assertEqual(records, rec_history.stored(self.state))
+
+    def test_card_counts_recovered_round_and_temporary_preview(self):
+        # An interrupted save can leave only the previous count in the readable backup.
+        rec_history.record_report(self.state, dict(self.report(3,'a/b'), round_id='continued'))
+        rec_history.record_report(self.state, dict(self.report(2,'A/B'), round_id='continued'))
+        self.path.write_bytes(b'{')
+        report = self.report(2,'A/B','other/new')
+        records = rec_history.stored(self.state)
+        rec_history.card_counts(self.state, report, records, round_id='continued')
+        self.assertEqual([row['times_recommended'] for row in report['candidates']], [1,1])
+        preview = dict(self.report(1,'a/b','c/d'), search_stats={'ranking_fallback':True})
+        with patch.object(rec_history,'read_json',side_effect=AssertionError('preview touched disk')):
+            rec_history.card_counts(self.state, preview, records)
+        self.assertTrue(all('times_recommended' not in row for row in preview['candidates']))
+        self.assertEqual(self.path.read_bytes(),b'{')
+
+    def test_card_counts_in_snapshot_survive_unreadable_history(self):
+        report = dict(self.report(1,'a/b','C/D'), round_id='current')
+        report['candidates'][0]['times_recommended'] = 700
+        path = self.state/'reports/recommend.json'
+        atomic_json(path, report)
+        atomic_json(self.path, {'a/b':{'at':self.stamp(2), 'times_recommended':3, 'round_id':'current'}}, backup=False)
+        original = path.read_bytes()
+        for _ in range(2):
+            cards = self.call('radar_snapshot')['reports']['recommend']
+            self.assertEqual([row['times_recommended'] for row in cards['candidates']], [3,1])
+            self.assertNotIn('round_id', cards)
+        self.path.write_bytes(b'{')
+        snap = self.call('radar_snapshot')
+        self.assertTrue(snap['warnings'])
+        self.assertTrue(all('times_recommended' not in row for row in snap['reports']['recommend']['candidates']))
+        self.assertEqual(path.read_bytes(), original)
+
     def test_implicit_and_explicit_work_period(self):
         rows=[dict(id=str(n),thread_name=title,updated_at=self.stamp(n))
               for n,title in [(1,'PDF'),(5,'research'),(8,'video')]]

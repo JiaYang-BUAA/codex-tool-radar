@@ -1,18 +1,24 @@
 import {App,applyDocumentTheme,applyHostStyleVariables} from '@modelcontextprotocol/ext-apps';
 import {OpenAIExtensions} from '@openai/mcp-extensions/app';
-const version = '0.10.3';
+const version = '1.0.0';
 const app = new App({name: 'codex-tool-radar', version}, {}, {autoResize: false});
 new OpenAIExtensions(app);
 const defaultModel = 'gpt-6.2-sol';
 const efforts = {default:'模型默认', none:'关闭推理', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'超高', max:'极高（max）'};
 const standardEfforts = ['low', 'medium', 'high', 'xhigh'];
 const defaultSettings = {
-  recommend_hours: 0, updates_hours: 0, use_codex_model: true, recommendation_count: 8, min_stars: 0, work_days: 7, repeat_days: 0,
+  recommend_hours: 0, updates_hours: 0, auto_update:true, use_codex_model: true, recommendation_count: 8, min_stars: 0, work_days: 7, repeat_days: -2,
   model_provider: 'codex', codex_model: defaultModel, api_model: defaultModel, reasoning_effort: 'high',
 };
 const state = {
   reports: {},
   recommendationRun: null,
+  diagnosisRun: null,
+  batch: null,
+  updateProgress: null,
+  updateCoverage: null,
+  updateJob: null,
+  pauseRequested: false,
   usageRuns: undefined,
   dismissed: new Set(),
   updatingFeedback: false,
@@ -40,9 +46,9 @@ let stopResize;
 const $=selector=>document.querySelector(selector);
 const statuses={up_to_date:'无新增变化',update_available:'发现更新',different_unverified:'差异待核实',local_modified:'本地有修改',local_modified_upstream_changed:'本地及上游变化',unknown_source:'尚未核实',unverifiable:'暂无法核实',check_failed:'检查失败',installed_ahead:'安装版本较新'};
 const workPresets = new Set([1, 3, 7, 14, 30]);
-const repeatIntervals = new Set([0, 7, 30, 90, -1]);
+const repeatIntervals = new Set([-2, 0, 7, 30, 90, -1]);
 const historyPageSize = 30;
-const historyView = {offset: 0, total: 0, revision: 0, loading: false};
+const historyView = {direction:'desc', offset: 0, total: 0, revision: 0, loading: false};
 const intervals=new Set([0,6,12,24,72,168]);
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=String(text);return n}
 function date(value,full=false){if(!value)return '时间未记录';const d=new Date(value);if(Number.isNaN(d.valueOf()))return '时间未核实';return d.toLocaleString('zh-CN',full?{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}:{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}
@@ -64,13 +70,154 @@ const statusHelp = {
 // Share explanations across rows and keep them outside the scrolling list.
 const statusTips = new Map();
 let activeTip;
+
+// Helpers live outside scrolling panels. Bind once per control and share text
+// across repeated rows, without copying credentials or triggering actions.
+const helpTips = new Map();
+let helpTimer, helpTarget;
 function hideStatusTip() {
+  if (helpTimer != null) window.clearTimeout(helpTimer);
+  helpTimer = null;
+  helpTarget = null;
   if (activeTip) activeTip.hidden = true;
   activeTip = null;
+}
+function explain(node, key, text, anchor = node) {
+  if (!node) return;
+  const id = 'help-' + key;
+  let tip = helpTips.get(id);
+  if (!tip) {
+    tip = el('div','help-tip');
+    tip.id = id;
+    tip.hidden = true;
+    tip.setAttribute('role','tooltip');
+    tip.append(el('span'));
+    tip.onmouseleave = e => {
+      if (activeTip === tip && !helpTarget?.contains(e.relatedTarget)) hideStatusTip();
+    };
+    document.body.append(tip);
+    helpTips.set(id,tip);
+  }
+  if (tip.firstChild.textContent !== text) {
+    tip.firstChild.textContent = text;
+    if (activeTip === tip && helpTarget?.isConnected) showStatusTip(helpTarget,tip);
+  }
+  if (node.dataset.explained === id) return;
+  node.dataset.explained = id;
+  const describe = control => {
+    const ids = (control.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean);
+    if (!ids.includes(id)) control.setAttribute('aria-describedby',[...ids,id].join(' '));
+  };
+  describe(node);
+  if (anchor !== node) describe(anchor);
+  // One hover target per label; nested form controls keep their normal behavior.
+  const surface = anchor.closest('label') || anchor;
+  const triggers = new Set([surface,...(node.labels || [])]);
+  for (const trigger of triggers) {
+    trigger.addEventListener('mouseenter', () => {
+      hideStatusTip();
+      helpTarget = trigger;
+      helpTimer = window.setTimeout(() => {
+        if (helpTarget === trigger && trigger.isConnected && !trigger.closest('[hidden]')) {
+          showStatusTip(trigger,tip);
+        }
+      }, 320);
+    });
+    trigger.addEventListener('mouseleave', e => {
+      if (helpTarget === trigger && !tip.contains(e.relatedTarget)) hideStatusTip();
+    });
+  }
+  anchor.addEventListener('focusin', e => {
+    if (!e.target.matches(':focus-visible')) return;
+    showStatusTip(surface,tip);
+  });
+  anchor.addEventListener('focusout', () => {
+    if (activeTip === tip || triggers.has(helpTarget)) hideStatusTip();
+  });
+}
+const interestHelp = '自动会参考近 180 天的使用记录。优先会先搜索该方向。关闭只停用这个长期偏好，近期任务仍可能匹配。';
+const tokenHelp = 'Token 是模型处理文本等内容的计量单位。缓存输入已包含在输入里，推理用量已包含在输出里，不用再相加。';
+function setupHelp() {
+  const hints = {
+    refresh: '重新读取本机保存的结果和当前进度。不会重新生成推荐，也不消耗模型额度。',
+    'work-days': '选择用最近多少天的工作寻找项目。可自定义 1–365 天。改动后请重新生成，常用 Skills 和效率诊断仍统计近 14 天。',
+    'custom-days': '输入 1–365 之间的整数。天数越少，越侧重最近几次任务。',
+    'recommendation-count': '每轮最多推荐 1–30 个项目，手动和定时生成均适用。合适项目较少时会少于设置值。',
+    'min-stars': 'Star 是 GitHub 上给仓库加星的人数。只显示达到此门槛的仓库，填 0 不限制。高星不保证适合当前工作。',
+    'codex-model': '选择用 Codex 账号筛选项目的模型。默认也由它分析近期工作，可在下方单独指定分析模型。',
+    'api-choice': '选择用 OpenAI API 筛选项目的模型。默认也用它分析近期工作。列表中的模型能否调用取决于当前密钥的权限。',
+    'custom-model': '输入 Codex 可用的完整模型 ID。填写前请确认账号能使用该模型。',
+    'api-model': '填写 API 支持的完整模型 ID。手动填写不会开通模型权限。',
+    'reasoning-effort': '控制模型筛选项目时投入的推理量。较高档位可能更慢、用量更大。未单独设置时，工作分析也跟随此档位。',
+    'analysis-summary': '工作分析先确定要找什么，再由主模型评估 GitHub 候选。展开后可以让这两步使用不同模型。',
+    'separate-planning': '开启后可单独选择分析近期工作的模型和强度。关闭后分析与筛选共用主模型和强度。',
+    'planning-model': '只负责从工作记录里提炼需求和搜索词。最后挑选项目仍用主模型。',
+    'planning-custom': '输入同一额度来源支持的模型 ID，只用于分析工作和生成检索词。',
+    'planning-effort': '只影响整理工作需求和提炼检索词的推理量。调高可能增加响应时间和模型用量。',
+    'preview-label': '这些候选已读过项目说明，仍在等待筛选。预览不计入推荐历史和推荐次数。',
+    'copy-install': '根据勾选的项目生成安装提示词。粘贴到 Codex 并发送后才会交给它处理，复制本身不会安装。',
+    'select-all': '只勾选本页当前显示的项目，下一步可复制安装提示词。勾选不会安装。',
+    'select-updates': '只勾选本次筛选范围内可更新的工具。点击“复制更新提示词”后仍需发给 Codex 处理。',
+    'open-updates': '只显示检测到上游有变化的工具，查看本地改动后再决定是否更新。',
+    'history-sort': '按上次推荐时间、累计推荐轮次或上次记录的 Star 数排序。同一仓库在一轮内只计一次。',
+    'history-filter': '选择“不感兴趣”可找回被你隐藏的仓库，点击“恢复推荐”解除屏蔽。',
+    'installed-refresh': '重新识别这台电脑上已安装的工具。适合在安装或卸载后使用，不查询 GitHub 最新版本。',
+    'installed-kind': 'Skill 是操作指南，MCP 把工具接入 Codex，插件可打包两者。“项目”包括单独安装的其他工具。',
+    'update-filter': '“只看更新”列出有上游变化的工具。“需要关注”可查看本地差异等情况。“未核实”不能说明已经是最新版。',
+    'check-updates': '分批核对有可靠来源的已安装工具。可以暂停后续查。这里只检查版本或文件变化，不会安装更新或调用模型。',
+    'pause-updates': '完成当前项后暂停。24 小时内再检查时，可跳过已完成且安装信息未变的项目。',
+    'stop-update-retry': '取消本轮限流后的自动续查，保留检查进度。需要时可手动继续。',
+    'copy-updates': '把勾选工具的更新要求复制给 Codex，先核对差异和本地修改。复制不会直接升级工具。',
+    'diagnosis-window': '仅覆盖可识别的近期记录。读取次数不等于独立完成的任务数。生成新诊断前保留上次结果。',
+    'calls-scope': '显示最近最多 20 次有模型调用的推荐与诊断任务。一个任务可能包含多次调用，继续执行会另记一条。',
+    'calls-provider': '按 Codex 账号或 OpenAI API 筛选下方任务，上方合计不随筛选条件变化。',
+    'calls-status': '按执行结果筛选下方任务。任务失败时，已发出的模型请求仍可能产生用量。',
+    'github-auth': '雷达当前使用的 GitHub 访问方式。它影响仓库查询额度，与模型账号和 API 费用分开。',
+    'github-caption': '这里是上次查询的快照。缓存命中表示复用了本地已有的公开文件，更新额度请点“刷新额度”。',
+    'use-codex-model': '开启后，推荐与诊断共用主模型。关闭后两者均使用本地规则，推荐仍需查询 GitHub。',
+    'model-provider': 'Codex 账号使用当前登录账号的额度。OpenAI API 使用 API Key，按 API 用量单独计费。',
+    'api-key': '用于 OpenAI API 的密钥。填入后点击旁边的“保存”，再测试连接。请不要把密钥发到聊天中。',
+    'remove-api-key': '移除雷达在本机保存的密钥。若已配置环境变量，雷达仍可使用其中的密钥。',
+    'github-token': '可选，用于以你的 GitHub 身份访问公开仓库。只需公开读取权限。没有令牌时也可使用已登录的 GitHub CLI 或匿名查询。',
+    'save-github-token': '保存在本机，后续 GitHub 请求优先使用这个令牌。它不能代替 OpenAI API Key。',
+    'remove-github-token': '移除本机保存的令牌。之后将尝试环境变量、GitHub CLI 或匿名访问。',
+    'repeat-days': '智能模式优先新项目，仓库有变化或出现新需求时可再次推荐。固定间隔按上次推荐计算。不限制仍会排除已安装和已屏蔽的项目。',
+    'recommend-hours': '自动生成新推荐的间隔。开启 AI 后，定时生成也可能消耗模型额度。选“关闭，仅手动”可停用定时生成。',
+    'updates-hours': '定时轮流检查已安装工具，每轮最多检查 4 项。只查询更新，不升级工具，也不调用模型。',
+    'auto-update': '每 24 小时检查一次工具雷达的新版本。通过支持的安装方式安装且文件未修改时可自动升级，不会升级其他工具。',
+  };
+  for (const [key,text] of Object.entries(hints)) {
+    const node = document.getElementById(key);
+    if (node) {
+      node.removeAttribute('title');
+      explain(node,key,text);
+    }
+  }
+  const pages = {
+    workspace:'按近期工作发现 GitHub 项目，查看推荐理由并选择想试的工具。',
+    history:'查看过去推荐过的仓库、推荐次数和安装状态，也能恢复隐藏的项目。',
+    installed:'查看本机工具、使用统计及可核实的更新。',
+    efficiency:'从跨会话的重复操作中寻找可以简化的步骤，优先利用已经安装的工具。',
+    calls:'查看模型调用次数、耗时、Token 和费用估算，排查推荐失败原因。',
+    settings:'管理模型额度来源、长期关注方向、重复策略和定时任务。',
+  };
+  for (const node of document.querySelectorAll('[data-tab]')) explain(node,'page-'+node.dataset.tab,pages[node.dataset.tab]);
+  for (const node of document.querySelectorAll('[data-model-refresh]')) {
+    node.removeAttribute('title');
+    explain(node,'model-refresh','重新读取可选的模型列表。不会重新分析工作，也不会生成推荐。');
+  }
+  explain($('#interests summary'),'interests',interestHelp);
+  explain($('#update-overview-label'),'overview','查看当前清单的检查结果分布。将鼠标移到具体的状态标签上，可以了解判断依据和下一步操作。');
+  explain($('#usage-stats summary'),'skills','按近期记录中成功读取 Skill 的次数统计，同一任务可能多次读取。');
+  explain($('.usage-section [data-run="context"]'),'usage-refresh','只刷新常用 Skills 统计，不会发起 AI 诊断，也不调用模型。');
+  explain($('#discovery summary'),'discovery','查看搜索找到的候选、哪些通过核验、哪些未入选。未被搜索返回的仓库不会出现在这里。');
+  explain($('#recommend-failures summary'),'failures','查看最近的失败或部分完成记录。可结合失败阶段判断该从哪里继续。');
+  explain($('.settings-note summary'),'schedule','查看何时执行定时任务，以及电脑休眠或离线对检查时间的影响。');
 }
 function showStatusTip(node, tip) {
   hideStatusTip();
   activeTip = tip;
+  helpTarget = node;
   const rect = node.getBoundingClientRect();
   tip.hidden = false;
   const x = rect.left + (rect.width - tip.offsetWidth) / 2;
@@ -80,10 +227,16 @@ function showStatusTip(node, tip) {
   tip.style.top = Math.max(8, Math.min(y, window.innerHeight - tip.offsetHeight - 8)) + 'px';
 }
 document.addEventListener('keydown', event => { if (event.key === 'Escape') hideStatusTip(); });
-document.addEventListener('scroll', hideStatusTip, true);
-window.addEventListener('resize', hideStatusTip);
-document.addEventListener('pointerdown', event => {
+document.addEventListener('scroll', event => {
   if (activeTip && !activeTip.contains(event.target)) hideStatusTip();
+}, true);
+window.addEventListener('resize', hideStatusTip);
+window.addEventListener('blur', hideStatusTip);
+document.addEventListener('input', hideStatusTip);
+document.addEventListener('change', hideStatusTip);
+document.addEventListener('visibilitychange', hideStatusTip);
+document.addEventListener('pointerdown', event => {
+  if (!activeTip?.contains(event.target)) hideStatusTip();
 });
 
 function badge(status) {
@@ -112,9 +265,10 @@ function badge(status) {
   return node;
 }
 function setTab(name){
+  if (name !== 'installed') cancelUpdateRetry();
   hideStatusTip();
+  flushPending();
   if (name !== 'settings') {
-    flushPending();
     clearKeyDraft();
     clearGithubDraft();
     updateModelFields();
@@ -126,8 +280,9 @@ function setTab(name){
     button.classList.toggle('active', active);
     button.setAttribute('aria-pressed', String(active));
   }
-  if (name === 'calls' && lastRead && Date.now() - lastRead >= 15000) return snapshot();
-  if (name === 'settings') return loadModels();
+  if ((name === 'calls' || name === 'efficiency') && lastRead && Date.now() - lastRead >= 15000) return snapshot();
+  if (name === 'installed') return readInstalled(true);
+  if (name === 'settings' || name === 'workspace') return loadModels();
   if (name === 'history') return loadHistory(0);
 }
 function textValue(value){if(typeof value==='string')return value;if(Array.isArray(value))return value.filter(v=>typeof v==='string').join('；');return ''}
@@ -191,6 +346,10 @@ $('#copy-install').onclick = async () => {
     '请审查安装脚本，只执行安装所需的操作。若需要管理员权限、覆盖已有文件、提供密钥或付费，请先向我确认。无法在本机安装的项目请说明原因。',
     '完成后逐项验证，告诉我安装位置、验证结果、如何使用，以及是否需要重启 Codex。'
   ].join('\n');
+  return copyPrompt(prompt, field, result);
+};
+
+async function copyPrompt(prompt, field, result) {
   field.value = prompt;
   let copied = false;
   try {
@@ -207,7 +366,7 @@ $('#copy-install').onclick = async () => {
   field.hidden = copied;
   result.textContent = copied ? '已复制，粘贴到 Codex 即可。' : '请复制下方提示词，粘贴到 Codex。';
   result.hidden = false;
-};
+}
 
 const channelLabels = new Map([
   ['recent','近期工作'], ['long_term','长期关注'], ['trending','热门新项目'], ['tools','工具增强'],
@@ -245,6 +404,10 @@ function renderDiscovery(report) {
   if (Number.isSafeInteger(stats?.titles_analyzed)) info.push('分析了 ' + stats.titles_analyzed + ' 个会话标题');
   if (Number.isSafeInteger(stats?.plan_skipped) && stats.plan_skipped > 0) info.push('已跳过 ' + stats.plan_skipped + ' 组不合规检索词');
   if (Number.isSafeInteger(stats?.github_cache_hits) && stats.github_cache_hits > 0) info.push('GitHub 缓存命中 ' + stats.github_cache_hits + ' 次');
+  if (stats?.next_batch) info.push('复用上轮候选继续筛选');
+  else if (stats?.plan_reused === true) info.push('复用相同工作分析，本轮已重新检索和筛选');
+  if (stats?.rank_reused) info.push('复用候选评估' + (Number.isSafeInteger(stats.rank_reused) ? ' ' + stats.rank_reused + ' 项' : ''));
+  if (elapsedTime(report?.elapsed_seconds)) info.push('本轮耗时 ' + elapsedTime(report.elapsed_seconds));
   if (Number.isSafeInteger(stats?.pool_size)) info.push('候选仓库 ' + stats.pool_size + ' 个');
   const hasLog = Array.isArray(report?.discovery_log) && report.discovery_log.length > 0;
   if (hasLog && Number.isSafeInteger(report.discovery_log_total) && report.discovery_log_total > report.discovery_log.length) {
@@ -259,10 +422,52 @@ function renderDiscovery(report) {
 $('#discovery').ontoggle = renderDiscoveryLog;
 $('#discovery-query').oninput = renderDiscoveryLog;
 
+function trialSteps(text) {
+  // Only split explicit lists. Preserve decimals, tool versions and ordinary prose.
+  const value = text.trim();
+  let parts = [];
+  if (/^①/.test(value)) parts = value.split(/[①②③④⑤⑥]/u).slice(1);
+  else if (value.includes('\n')) parts = value.split(/\n+/);
+  parts = parts.map(t => t.trim().replace(/^(?:\d[.、)]\s+|[-•]\s+)/,'')).filter(Boolean);
+  if (parts.length < 2 || parts.length > 6) return document.createTextNode(value);
+  const list = el('ol','trial-steps');
+  for (const text of parts) list.append(el('li','',text));
+  return list;
+}
+
+function candidateDetails(c, scenario, description) {
+  const seen = new Set([scenario,description]);
+  const details = el('details','candidate-details');
+  const fields = el('dl','insights');
+  for (const [label,value,steps] of [
+    ['推荐理由', c.reason],
+    ['适用场景', c.use_case],
+    ['和现有工具相比', c.existing_tools_comparison],
+    ['试用步骤', c.quick_start, true],
+    ['接入条件', c.installation_requirements || c.requirements || c.integration_notes],
+    ['使用限制', c.limitations],
+  ]) {
+    let text = textValue(value).trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    if (scenario && text.startsWith(scenario)) text = text.slice(scenario.length).trim();
+    if (!text || text === description) continue;
+    const detail = el('dd');
+    if (steps) detail.append(trialSteps(text));
+    else detail.textContent = text;
+    fields.append(el('dt','',label),detail);
+  }
+  if (!fields.childElementCount) return null;
+  const summary = el('summary','','查看详情');
+  explain(summary,'project-details','展开查看对比和试用建议。只读取已有内容，不调用模型，也不会自动执行这些步骤。');
+  details.append(summary,fields);
+  return details;
+}
+
 function candidateCard(c, history = false) {
   const row = el('article','candidate');
   const repo = repoName(c);
-  const url = safeLink(c.project_url || c.skill_url || c.html_url || (repo ? 'https://github.com/'+repo : ''));
+  const url = safeLink(c.skill_url || c.project_url || c.html_url || (repo ? 'https://github.com/'+repo : ''));
   const title = el(url ? 'a' : 'span', 'candidate-title', candidateName(c));
   if (url) {
     title.href = url;
@@ -283,8 +488,20 @@ function candidateCard(c, history = false) {
     };
     top.append(box);
   }
-  top.append(title,starCount(c));
-  row.append(top);
+  const times = c.times_recommended;
+  const known = Number.isSafeInteger(times) && times > 0;
+  const frequency = times === 1 ? '首次推荐' : '推荐 ' + times + ' 次';
+  const countHelp = '按本机可追溯的推荐轮次统计，同一仓库每轮计一次。旧版记录可能不完整。';
+  const body = history ? row : el('div','candidate-body');
+  const side = history ? null : el('div','candidate-side');
+  top.append(title);
+  (side || top).append(starCount(c));
+  if (side && known && !c.ranking_fallback) {
+    const count = el('span','candidate-count',frequency);
+    count.title = countHelp;
+    side.append(count);
+  }
+  body.append(top);
   const description = nonempty(c.project_description) || nonempty(c.skill_description) || (c.skill_name ? '' : nonempty(c.description));
   if (description || !history) {
     const summary = el('p','candidate-description',description || '功能说明待补充');
@@ -294,20 +511,22 @@ function candidateCard(c, history = false) {
       tag.title = sources.join(' · ');
       summary.prepend(tag);
     }
-    row.append(summary);
+    body.append(summary);
   }
+  let expanded;
   const actions = el('div','candidate-actions');
   if (history) {
     const info = [repo !== candidateName(c) ? repo : '', c.at ? '上次推荐 '+date(c.at,true) : ''].filter(Boolean);
-    const known = Number.isSafeInteger(c.times_recommended) && c.times_recommended > 0;
-    const count = el('span','history-count',known ? '推荐 ' + c.times_recommended + ' 次' : '推荐次数未知');
-    count.title = '按本机可追溯的推荐轮次统计，同一仓库每轮计一次。旧版记录可能不完整。';
+    const count = el('span','history-count',known ? frequency : '推荐次数未知');
+    count.title = countHelp;
     const meta = el('div','history-info');
     meta.append(count);
+    if (c.installed === true) meta.append(el('span','history-installed','已安装'));
     if (info.length) meta.append(el('span','',info.join(' · ')));
     actions.append(meta);
   } else {
-    const scenario = firstSentence(c.existing_tools_comparison ? (c.use_case || c.reason) : c.reason);
+    const scenario = firstSentence(c.use_case || c.reason);
+    expanded = candidateDetails(c, scenario, description);
     if (scenario) {
       const detail = el('div','candidate-scenario');
       detail.append(el('span','','适用场景'),document.createTextNode(scenario));
@@ -318,7 +537,9 @@ function candidateCard(c, history = false) {
     const dismissed = history && c.feedback === 'rejected';
     const button = el('button',dismissed ? 'feedback-button restore' : 'feedback-button',dismissed ? '恢复推荐' : '不感兴趣');
     button.type = 'button';
-    button.title = (dismissed ? '恢复推荐仓库 ' : '不再推荐仓库 ') + repo;
+    explain(button,dismissed ? 'restore' : 'dismiss',dismissed
+      ? '解除对这个仓库的屏蔽。下次仍按推荐间隔和当前条件筛选。'
+      : '以后不再推荐这个仓库。同方向的其他项目仍可推荐，可到推荐历史中恢复。');
     button.setAttribute('aria-label',button.textContent+' · '+repo);
     if (history && !dismissed) {
       const accepted = c.feedback === 'accepted';
@@ -326,14 +547,17 @@ function candidateCard(c, history = false) {
       useful.type = 'button';
       useful.setAttribute('aria-pressed',String(accepted));
       useful.setAttribute('aria-label','有用 · '+repo);
-      useful.title = accepted ? '撤销有用标记' : '将该项目作为长期关注的参考';
+      explain(useful,accepted ? 'unrate' : 'rate',accepted ? '撤销这个项目的有用标记。' :
+        '告诉雷达这个项目对你有帮助，作为后续推荐的参考。不会安装项目或在 GitHub 上加星。');
       useful.onclick = () => setFeedback(repo,false,!accepted);
       actions.append(useful);
     }
     button.onclick = () => setFeedback(repo,!dismissed);
-    actions.append(button);
+    (side || actions).append(button);
   }
-  if (actions.childElementCount) row.append(actions);
+  if (actions.childElementCount) body.append(actions);
+  if (side) row.append(body,side);
+  if (expanded) row.append(expanded);
   return row;
 }
 
@@ -345,6 +569,7 @@ function updateHistoryControls() {
   const {offset, total, loading} = historyView;
   const pending = state.updatingFeedback || !state.connected;
   $('#history-filter').disabled = pending || loading;
+  $('#history-sort').disabled = $('#history-direction').disabled = pending || loading;
   $('#history-prev').disabled = pending || loading || offset === 0;
   $('#history-next').disabled = pending || loading || offset + historyPageSize >= total;
   for (const button of document.querySelectorAll('.feedback-button')) {
@@ -360,7 +585,9 @@ async function loadHistory(offset = historyView.offset) {
   target.setAttribute('aria-busy','true');
   updateHistoryControls();
   try {
-    const data = await call('radar_history',{offset,limit:historyPageSize,filter});
+    const sort = $('#history-sort').value;
+    const direction = historyView.direction;
+    const data = await call('radar_history',{offset,limit:historyPageSize,filter,sort,direction});
     if (revision !== historyView.revision) return;
     if (!Array.isArray(data.items) || !Number.isSafeInteger(data.total) || data.total < 0) {
       throw new Error('Incomplete history');
@@ -410,6 +637,7 @@ async function setFeedback(repo,dismissed,useful) {
     if (state.dismissed.has(repo.toLowerCase()) !== dismissed) throw new Error('Feedback not confirmed');
     acceptRecommendationRun(data, true);
     renderCandidates();
+    renderEfficiency();
     if (useful !== undefined) notice(useful ? '已标记有用，将用于判断长期关注方向。' : '已撤销有用标记。');
     else notice(dismissed ? '已隐藏该仓库，可在推荐历史中恢复。' : '已恢复该仓库。');
     if (historyVisible()) await loadHistory();
@@ -422,9 +650,14 @@ async function setFeedback(repo,dismissed,useful) {
   }
 }
 
-function modeLabel(provider, model, effort) {
+function modeLabel(provider, model, effort, planningModel, planningEffort) {
   if (provider !== 'codex' && provider !== 'openai') return '本地规则';
   const label = provider === 'codex' ? 'Codex 模型分析' : 'OpenAI API';
+  if (validModel(planningModel) && Object.hasOwn(efforts, planningEffort) &&
+      (planningModel !== model || planningEffort !== effort)) {
+    return [provider === 'codex' ? 'Codex 账号' : label, '分析 ' + planningModel + ' ' + efforts[planningEffort],
+      '筛选 ' + model + (Object.hasOwn(efforts, effort) ? ' ' + efforts[effort] : '')].join(' · ');
+  }
   const strength = Object.hasOwn(efforts, effort) ? '推理强度 ' + efforts[effort] : '';
   return [label, nonempty(model), strength].filter(Boolean).join(' · ');
 }
@@ -467,9 +700,16 @@ function beforeModelRequest(run) {
 function recommendationRunning() {
   return ['queued','running'].includes(state.recommendationRun?.status);
 }
+function diagnosisRunning() {
+  return ['queued','running'].includes(state.diagnosisRun?.status);
+}
+function modelJobRunning() {
+  return recommendationRunning() || diagnosisRunning();
+}
 function acceptRecommendationRun(data, edited = false) {
   // Settings and feedback replies can arrive while a more recent job is polling.
   if (edited && state.busy) return;
+  if (Object.hasOwn(data, 'batch') || !edited) state.batch = isRecord(data.batch) ? data.batch : null;
   if (Object.hasOwn(data, 'recommendation_run')) {
     state.recommendationRun = isRecord(data.recommendation_run) ? data.recommendation_run : null;
   } else if (edited && state.recommendationRun?.can_resume) {
@@ -481,8 +721,99 @@ function resumeToken() {
   return r?.can_resume === true && ['failed','partial'].includes(r.status) &&
     ['search','ranking','extra_search','saving'].includes(r.resume_stage) && nonempty(r.resume_id) ? r.resume_id : null;
 }
+const stageHelp = {
+  prepare: '正在读取当前设置、工作记录和本机工具清单。',
+  planning: '正在从近期工作中找出重复步骤，整理适合搜索的关键词。',
+  search: '正在从 GitHub 获取候选或核实项目说明、Star 和安装状态。',
+  ranking: '正在用模型比较候选项目与你的工作需求。预览中的项目还没有正式入选。',
+  extra_search: '首轮候选不足，正在换用其他关键词补充搜索。',
+  extra_ranking: '正在评估补充找到的项目，避免与已选项目重复。',
+  saving: '正在保存推荐结果和历史记录。这一步不调用模型。',
+};
+function recommendationHelp() {
+  const button = $('#recommend');
+  const wrapper = $('#generate-tip');
+  wrapper.tabIndex = button.disabled ? 0 : -1;
+  wrapper.setAttribute('aria-label',button.textContent);
+  const run = state.recommendationRun;
+  const running = recommendationRunning();
+  const current = running && Object.hasOwn(stageHelp,run.stage) ? stageHelp[run.stage] : '';
+  const cost = !state.settings.use_codex_model ? '按本地规则筛选，不调用模型。' :
+    state.settings.model_provider === 'openai' ? '模型调用按 API 用量计费。' : '模型调用消耗 Codex 额度。';
+  let text = '根据选定天数内的工作重新搜索 GitHub，再筛选合适的项目。' + cost;
+  if (running) text = (current || '本轮推荐正在处理。') + '刷新页面只查看进度，不会重复发起任务。';
+  else if (!state.connected || !state.settingsLoaded) text = '连接本地服务并读取设置后，即可按近期工作查找项目。';
+  else if (missingApiKey()) text = '当前选择了 OpenAI API。请先在设置中保存 API Key，或切换到 Codex 账号。';
+  else if (diagnosisRunning()) text = '效率诊断正在运行，完成后即可生成推荐。';
+  else if (updateRunning()) text = '正在检查已安装工具，完成或暂停后即可生成推荐。';
+  else if (run?.status === 'failed' || run?.status === 'partial') {
+    text = '重新开始一轮搜索和筛选。' + (resumeToken() ? '只想接着上次的进度，请用下方的继续按钮。' : '') + cost;
+  }
+  explain(button,'generate',text,wrapper);
+  explain($('#recommend-stage'),'stage',running ? text : '查看本轮停止的阶段。更多原因可在“调用记录”里的“近期失败记录”查看。');
+}
+function updateBatchControl() {
+  recommendationHelp();
+  const button = $('#next-batch');
+  const batch = state.batch;
+  const available = batch?.available === true && batch.remaining > 0;
+  button.disabled = $('#recommend').disabled || !available;
+  const tip = $('#batch-tip');
+  const cost = !state.settings.use_codex_model ? '使用本地规则，不调用模型。'
+    : state.settings.model_provider === 'openai' ? 'AI 筛选按 API 用量计费。' : 'AI 筛选消耗 Codex 额度。';
+  const reason = available
+    ? '剩余 ' + batch.remaining + ' 个候选。跳过新搜索，联网核实后再选一组。候选自本轮生成起保留 6 小时。' + cost
+    : (nonempty(batch?.reason) || '请先生成推荐。') + '有剩余候选时，可在 6 小时内换一组，不重新搜索 GitHub。';
+  tip.tabIndex = button.disabled ? 0 : -1;
+  tip.setAttribute('aria-label','换一批');
+  const waiting = diagnosisRunning() ? '请等效率诊断完成后再换一批。' : recommendationRunning() ? '请等本轮推荐完成后再换一批。' : '';
+  explain(button,'batch',waiting+reason,tip);
+}
+
+function elapsedTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '';
+  if (seconds < 1) return seconds < .1 ? '不足 0.1 秒' : seconds.toFixed(1) + ' 秒';
+  const total = Math.round(seconds), minutes = Math.floor(total / 60);
+  return minutes ? minutes + ' 分 ' + total % 60 + ' 秒' : total + ' 秒';
+}
+
+let previewSignature;
+function renderPreview(run) {
+  const panel = $('#ranking-preview');
+  const preview = recommendationRunning() ? run?.preview : null;
+  const rows = Array.isArray(preview?.candidates) ? preview.candidates.filter(c =>
+    isRecord(c) && candidateName(c) && !state.dismissed.has(repoName(c).toLowerCase())).slice(0,8) : [];
+  const signature = JSON.stringify([preview?.total,rows]);
+  if (previewSignature === signature) return;
+  previewSignature = signature;
+  panel.hidden = !rows.length;
+  const list = $('#preview-list');
+  list.replaceChildren();
+  if (!rows.length) {
+    panel.open = false;
+    return;
+  }
+  const count = Number.isSafeInteger(preview.total) && preview.total >= rows.length ? preview.total : rows.length;
+  $('#preview-label').textContent = '待筛选候选 · ' + (count > rows.length ? '预览 ' + rows.length + ' / ' + count : count + ' 个');
+  list.append(el('p','fineprint','AI 仍在筛选中，这些项目暂不计入推荐历史。'));
+  for (const c of rows) {
+    const row = el('div','preview-row');
+    const url = installTarget(c);
+    const name = el(url ? 'a' : 'span','preview-title',candidateName(c));
+    if (url) {
+      name.href = url;
+      name.target = '_blank';
+      name.rel = 'noopener noreferrer';
+    }
+    row.append(name,starCount(c));
+    if (nonempty(c.project_description)) row.append(el('p','',c.project_description));
+    list.append(row);
+  }
+}
+
 function renderRecommendationRun() {
   const run = state.recommendationRun;
+  renderPreview(run);
   const running = recommendationRunning();
   const partial = run?.status === 'partial';
   const failed = run?.status === 'failed' || partial;
@@ -554,21 +885,26 @@ function renderOverview(runs) {
   $('#calls-scope').textContent = runs.length ? '最近 ' + runs.length + ' 次有调用的任务' : '';
   const cards = [];
   const calls = runs.flatMap(run => run.calls);
-  const add = (title, metric, unit='') => {
+  const add = (title, metric, helpKey, description, unit='') => {
     const group = el('div','calls-stat');
     const value = el('dd','',metric.value);
     if (unit) value.append(el('span','calls-unit',unit));
     const label = el('dt','',title);
     if (metric.partial) label.append(el('span','partial-tag','仅已知'));
     group.append(label, value);
+    explain(group,helpKey,description);
     cards.push(group);
   };
   if (calls.length) {
-    add('模型调用', {value:countFormat.format(calls.length)}, '次');
-    add('Token 总量', aggregate(calls,'total_tokens'));
-    for (const [source, title] of [['openai','API 预估费用'],['codex','Codex 等价费用']]) {
+    add('模型调用', {value:countFormat.format(calls.length)}, 'total-requests',
+        '合计推荐与诊断的实际模型调用。一次推荐可能包含工作分析、筛选和补筛。','次');
+    add('Token 总量', aggregate(calls,'total_tokens'),'total-tokens',tokenHelp);
+    for (const [source, title, description] of [
+      ['openai','API 预估费用','按已知 Token 和本地价格估算。缺失的用量不计入合计，实际费用以 API 账单为准。'],
+      ['codex','Codex 等价费用','把 Codex 账号的用量按 API 标准价格折算，仅供比较，不代表你实际支付的 API 费用。'],
+    ]) {
       const rows = runs.filter(r => r.provider === source).flatMap(r => r.calls);
-      if (rows.length) add(title, aggregate(rows,'estimated_usd'));
+      if (rows.length) add(title, aggregate(rows,'estimated_usd'),'total-'+source,description);
     }
   }
   target.replaceChildren(...cards);
@@ -592,7 +928,7 @@ function usageTime(value) {
 }
 function callDetail(call, run) {
   const row = el('li');
-  const stage = Object.hasOwn(recommendationStages,call.stage) ? recommendationStages[call.stage] : '模型调用';
+  const stage = call.stage === 'diagnosis' ? '效率诊断' : Object.hasOwn(recommendationStages,call.stage) ? recommendationStages[call.stage] : '模型调用';
   const tokens = aggregate([call],'total_tokens'), cost = aggregate([call],'estimated_usd');
   const head = el('div','usage-call-head');
   const amount = cost.known ? (run.provider === 'codex' ? 'API 等价 ' : '预估 ') + cost.value : '费用' + cost.value;
@@ -601,7 +937,7 @@ function callDetail(call, run) {
     el('span','usage-price',amount));
   const details = el('div','usage-call-data');
   const model = validModel(call.model) ? call.model : validModel(run.model) ? run.model : '模型未知';
-  details.append(el('span','',[usageTime(call.at)[1],model].filter(Boolean).join(' · ')),
+  details.append(el('span','',[usageTime(call.at)[1],model,elapsedTime(call.elapsed_seconds)].filter(Boolean).join(' · ')),
     el('span','',usageBreakdown('输入',call.input_tokens,{'缓存命中':call.cached_input_tokens,'缓存写入':call.cache_write_tokens})),
     el('span','',usageBreakdown('输出',call.output_tokens,{'推理':call.reasoning_tokens})));
   row.append(head,details);
@@ -616,8 +952,12 @@ function usageRow(run, open) {
   const [day, clock] = usageTime(run.started_at);
   const time = el('span','usage-time',day);
   time.append(el('small','',clock));
-  const model = el('span','usage-model',validModel(run.model) ? run.model : '模型未知');
-  model.append(el('small','',run.provider === 'codex' ? 'Codex 账号' : 'OpenAI API'));
+  const called = [...new Set(run.calls.map(c => c.model).filter(validModel))];
+  const fallback = validModel(run.model) ? run.model : '模型未知';
+  const model = el('span','usage-model',called.length > 1 ? called.length+' 个模型' : called[0] || fallback);
+  if (called.length > 1) model.title = called.join(' → ');
+  const task = run.calls.some(call => call.stage === 'diagnosis') ? '效率诊断' : '工具推荐';
+  model.append(el('small','',task+' · '+(run.provider === 'codex' ? 'Codex 账号' : 'OpenAI API')));
   const tokens = aggregate(run.calls,'total_tokens');
   const price = aggregate(run.calls,'estimated_usd');
   const metric = (cls, m, title) => {
@@ -648,7 +988,7 @@ function filterUsage() {
   $('#model-usage').hidden = !shown;
   $('.calls-filters').hidden = !runs.length;
   displayMessage('#usage-empty',shown ? '' : runs.length ? '没有符合筛选条件的任务。'
-    : state.usageRuns ? '还没有模型调用记录。使用 AI 生成推荐后即可查看用量。'
+    : state.usageRuns ? '还没有模型调用记录。使用 AI 生成推荐或诊断后即可查看用量。'
     : '当前服务未提供调用记录，请重新打开工具雷达。');
 }
 $('#calls-provider').onchange = $('#calls-status').onchange = filterUsage;
@@ -725,58 +1065,478 @@ function renderCandidates(){
   renderDiscovery(report);
   renderRecommendationBasis(report);
   const target=$('#candidates');
+  const open = new Set([...target.querySelectorAll('.candidate-details[open]')].map(item=>item.dataset.target));
   const minimum = state.settings.min_stars;
-  const original = (report?.candidates || []).filter(c => candidateName(c));
+  const original = (report?.candidates || []).filter(c => c.installed !== true && candidateName(c));
   const rows = original.filter(c => !state.dismissed.has(repoName(c).toLowerCase()));
   const candidates = rows.filter(c => !minimum ||
     (Number.isSafeInteger(c.stargazers_count) && c.stargazers_count >= minimum));
   $('#project-total').textContent=report?String(candidates.length):'—';
   target.replaceChildren();
   if(!report) empty(target,'从近期工作开始','点击“生成推荐”，查找适合你的工具项目。');
+  else if(!original.length && report.all_installed) empty(target,'这批项目都已安装','可以在“已安装”里管理，或重新生成推荐。');
   else if(!rows.length && original.length) empty(target,'本轮项目均已隐藏','可在推荐历史中恢复，或重新生成推荐。');
   else if(!candidates.length && rows.length) empty(target, '当前列表没有达到 '+minimum.toLocaleString()+' Star 的项目', '可降低最低 Star 数，或重新生成推荐。');
   else {
     const status = recommendationStatus(report);
     if (!candidates.length) empty(target, status.title, status.detail);
     else {
-      target.append(...candidates.map(c => candidateCard(c)));
+      target.append(...candidates.map(c => {
+        const card = candidateCard(c);
+        const details = card.querySelector('.candidate-details');
+        if (details) {
+          details.dataset.target = installTarget(c) || repoName(c) || candidateName(c);
+          details.open = open.has(details.dataset.target);
+        }
+        return card;
+      }));
       if (rows.length > candidates.length) target.append(el('p','fineprint','只显示至少 '+minimum.toLocaleString()+' Star 的项目。'));
     }
     if (status.warning) target.append(el('p','fineprint',status.warning));
   }
   updateSelection();
 }
+function diagnosticReport() {
+  // A local usage refresh must never replace a dedicated diagnosis.
+  const context = state.reports.context;
+  return state.reports.diagnose ?? (context?.efficiency
+    ? {...context.efficiency, generated_at:context.generated_at, mode:'rules'} : null);
+}
+function diagnosisMode(mode, model, effort) {
+  if (mode === 'rules') return '本地规则';
+  if (!['codex','openai'].includes(mode)) return '未记录来源';
+  return [mode === 'openai' ? 'OpenAI API' : 'Codex 账号',
+    validModel(model) ? model : '', Object.hasOwn(efforts,effort) ? '思考强度 '+efforts[effort] : ''
+  ].filter(Boolean).join(' · ');
+}
+function renderDiagnosisStatus() {
+  const report = diagnosticReport(), run = state.diagnosisRun, running = diagnosisRunning();
+  const button = $('#refresh-efficiency'), tip = $('#diagnose-tip');
+  const settings = state.settings, ai = settings.use_codex_model;
+  const provider = ai ? settings.model_provider : 'rules';
+  const next = diagnosisMode(provider,provider === 'openai' ? settings.api_model : settings.codex_model,
+                            settings.reasoning_effort);
+  const skipped = report?.skipped === 'insufficient_evidence';
+  const last = report && !skipped ? diagnosisMode(report.mode,report.model,report.reasoning_effort) : '';
+  const cost = !ai ? '不消耗模型额度' : provider === 'openai' ? '按 API 用量计费' : '消耗 Codex 额度';
+  const blocked = !state.settingsLoaded ? '请先读取已保存的设置。' :
+    state.settingsDirty ? '请先确认工作台设置已保存。' :
+    missingApiKey() ? '请在设置中保存 API Key，或切换到 Codex 账号。' : '';
+  const same = last && last === next && !blocked;
+  const label = !state.settingsLoaded ? blocked : [
+    same ? '上次及下次' : '下次诊断', next, blocked || cost
+  ].join(' · ');
+  displayMessage('#diagnosis-mode', label);
+  const context = [];
+  if (last && !same) context.push('上次诊断 · '+last);
+  if (skipped) context.push('上次未调用模型');
+  if (Number.isSafeInteger(report?.days) && report.days > 0) context.push('近 '+report.days+' 天');
+  if (Number.isSafeInteger(report?.threads_examined)) context.push('查看 '+report.threads_examined+' 个会话');
+  if (report?.partial) context.push('覆盖部分记录');
+  if (report?.generated_at) context.push(date(report.generated_at)+' 更新');
+  const duration = elapsedTime(report?.elapsed_seconds);
+  if (duration) context.push('耗时 '+duration);
+  displayMessage('#diagnosis-window',context.join(' · '));
+  const active = {
+    prepare:'正在整理近期工作和工具使用记录…', diagnosis:'正在分析重复步骤和可行的改进…',
+    saving:'正在保存诊断结果…'
+  };
+  const message = running ? (Object.hasOwn(active,run.stage) ? active[run.stage] : '正在准备效率诊断…') :
+    run?.status === 'failed' ? diagnosticText(run.error,'诊断未完成，请稍后再试。') : '';
+  const status = $('#diagnosis-status');
+  displayMessage('#diagnosis-status',message + (message && report ? ' 下方保留上次结果。' : ''));
+  status.classList.toggle('error',run?.status === 'failed');
+  status.classList.toggle('running',running);
+  const buttonText = running ? '诊断中…' : report && !skipped && last === next ? '重新诊断' : '生成诊断';
+  if (button.textContent !== buttonText) button.textContent = buttonText;
+  tip.tabIndex = button.disabled ? 0 : -1;
+  tip.setAttribute('aria-label',buttonText);
+  const summary = '分析近 14 天内最多 30 个会话。';
+  const help = running ? '本轮诊断仍在运行，切换页面不会重新调用模型。' :
+    blocked || (recommendationRunning() || updateRunning() ? '请等当前任务结束后再生成诊断。' :
+      summary + (ai ? '沿用工具推荐的主模型和思考强度。仅手动生成时发送脱敏工作标题、操作摘要、已有工具名和候选简介，不发送完整对话。'+cost+'。'
+       : 'AI 已关闭，在本机按使用记录匹配建议，不调用模型。'));
+  explain(button,'refresh-efficiency',help,tip);
+  if (running) $('#diagnosis-list').setAttribute('aria-busy','true');
+  else $('#diagnosis-list').removeAttribute('aria-busy');
+}
+let diagnosticSource;
+function renderEfficiency() {
+  const diagnosis = diagnosticReport();
+  const signature = JSON.stringify([diagnosis,[...state.dismissed]]);
+  if (diagnosticSource === signature) return;
+  diagnosticSource = signature;
+  const target = $('#diagnosis-list');
+  const rows = Array.isArray(diagnosis?.items) ? diagnosis.items.filter(row =>
+    isRecord(row) && nonempty(row.title) && nonempty(row.evidence)).slice(0,4) : [];
+  $('#efficiency-count').textContent = rows.length ? rows.length + ' 条建议' : '';
+  target.replaceChildren();
+  if (!rows.length) {
+    if (!diagnosis) empty(target,'找出工作中可以简化的步骤',
+      '点“生成诊断”分析近 14 天内最多 30 个会话，优先寻找现有工具能解决的问题。',true);
+    else if (diagnosis.skipped === 'insufficient_evidence' || diagnosis.mode === 'rules') {
+      empty(target,'暂时没有足够的重复操作证据','本次未调用模型。积累更多会话后再试。',true);
+    } else empty(target,'本次没有发现值得优先改进的步骤','模型已完成分析。可在“调用记录”中查看本次用量。',true);
+    return;
+  }
+  for (const item of rows) {
+    const section = el('article','diagnosis-item');
+    const heading = el('div','diagnosis-title');
+    const title = el('div');
+    title.append(el('h3','',item.title),el('p','fineprint',item.evidence));
+    heading.append(title);
+    section.append(heading);
+    const fields = el('dl','insights');
+    for (const [label,key] of [['可能的重复步骤','finding'],['已有工具','reuse'],
+                              ['推荐项目','project'],['自动化建议','automation'],['如何验证','check']]) {
+      if (!nonempty(item[key])) continue;
+      const text = el('dd','',item[key]);
+      const url = nonempty(item.repository);
+      if (key === 'project' && url && state.dismissed.has(url.slice('https://github.com/'.length).toLowerCase())) continue;
+      if (key === 'project' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/.test(url)
+          && safeLink(url) === url) {
+        const link = el('a','diagnosis-link','查看仓库');
+        link.href = url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        text.append(link);
+      }
+      fields.append(el('dt','',label),text);
+    }
+    if (fields.childElementCount) section.append(fields);
+    const prompt = nonempty(item.prompt);
+    if (prompt) {
+      const button = el('button','secondary copy-optimization','复制优化提示词');
+      button.type = 'button';
+      const status = el('span','fineprint');
+      status.setAttribute('role','status');
+      const field = el('textarea','diagnosis-prompt');
+      field.readOnly = true;
+      field.setAttribute('aria-label','优化提示词');
+      field.rows = 5;
+      field.hidden = status.hidden = true;
+      button.onclick = () => copyPrompt(prompt,field,status);
+      button.setAttribute('aria-label','复制优化提示词 · '+item.title);
+      explain(button,'optimize','复制针对这项重复操作的改进建议。粘贴到 Codex 并发送后，才会交给它处理。');
+      heading.append(button);
+      section.append(status,field);
+    }
+    target.append(section);
+  }
+}
+
 function renderUsage(){const work=state.reports.context;const target=$('#usage');target.replaceChildren();const evidence=(work?.usage_evidence||[]).filter(e=>e.type==='skill_read'&&Number.isFinite(e.count)&&e.count>0).sort((a,b)=>b.count-a.count);if(!work)empty(target,'尚无使用统计','点击“刷新统计”，读取近期实际 Skill 使用证据。',true);else if(!evidence.length)empty(target,'未识别到 Skill 读取','历史覆盖可能不完整；这不代表你没有使用过 Skill。',true);else{const max=Math.max(...evidence.map(e=>e.count));for(const item of evidence.slice(0,8)){const row=el('div','usage-row');row.append(el('span','usage-name',item.name),el('span','usage-count',item.count+' 次'));const track=el('div','usage-track'),bar=el('span');bar.style.width=Math.max(3,item.count/max*100)+'%';track.append(bar);row.append(track);target.append(row)}}const end=work?.generated_at?new Date(work.generated_at):null;const days=Number(work?.days||work?.coverage?.days||14);if(end&&!Number.isNaN(end.valueOf())&&days>0&&days<=365){const start=work?.window_start||work?.coverage?.start||new Date(end.valueOf()-days*86400000).toISOString();$('#coverage-period').textContent=date(start)+' — '+date(end.toISOString())}else $('#coverage-period').textContent='最近 14 天 · 部分调用证据';}
+const upstreamChanges = new Set(['update_available', 'local_modified_upstream_changed']);
+const updateKinds = new Map([['skill','Skill'], ['mcp','MCP'], ['plugin','插件'], ['project','项目']]);
+const updateChoices = new Map();
+let installed = null, installedTimer, installedReading = false, scanStarted = 0;
+function queueInstalledRead() {
+  window.clearTimeout(installedTimer);
+  if (installed?.refreshing && state.connected && !document.hidden) {
+    installedTimer = window.setTimeout(() => readInstalled(false), 900);
+  }
+}
+
+function acceptInstalled(value) {
+  if (!Array.isArray(value?.items)) return false;
+  const next = {...value, items:value.items.filter(item=>isRecord(item) && nonempty(item.id) && nonempty(item.name))};
+  if (next.refreshing) {
+    scanStarted ||= Date.now();
+    if (Date.now() - scanStarted > 45000) {
+      next.refreshing = false;
+      next.error = true;
+    }
+  } else scanStarted = 0;
+  const changed = !installed || Boolean(next.error) !== Boolean(installed.error)
+    || (!next.items.length && next.refreshing !== installed.refreshing)
+    || JSON.stringify(next.items) !== JSON.stringify(installed.items);
+  installed = next;
+  queueInstalledRead();
+  return changed;
+}
+
+// Scan locally on entry. Poll only while the shared scan runs, even when the user switches tabs.
+async function readInstalled(refresh) {
+  if (!state.connected || installedReading || document.hidden) return;
+  installedReading = true;
+  if (refresh) scanStarted = Date.now();
+  window.clearTimeout(installedTimer);
+  updateInstalledControls();
+  try {
+    const data = await call('radar_installed',{refresh});
+    if (!Array.isArray(data?.items)) throw new Error('清单不可用');
+    if (acceptInstalled(data)) {
+      renderUpdates();
+      renderInventory();
+    }
+    if (!data.refreshing && !data.error) {
+      // An earlier snapshot may predate the scan. Pick up new recommendation exclusions.
+      if (snapshotRequest) await snapshotRequest;
+      await snapshot();
+    }
+  } catch {
+    installed = {...installed, error:true, refreshing:false};
+    renderUpdates();
+    renderInventory();
+  } finally {
+    installedReading = false;
+    updateInstalledControls();
+  }
+}
+
+// Only this panel's own uninterrupted check may retry. A snapshot alone never arms a timer.
+let updateRetry, updateGeneration = 0;
+function cancelUpdateRetry() {
+  updateGeneration++;
+  if (!updateRetry) return;
+  window.clearTimeout(updateRetry.timer);
+  updateRetry = null;
+  renderUpdateProgress();
+}
+
+function scheduleUpdateRetry(progress, generation) {
+  const delay = progress.retry_at * 1000 - Date.now();
+  if (generation !== updateGeneration || progress.status !== 'limited' || progress.remaining === 0 ||
+      !state.updateJob || progress.run_id !== state.updateJob || !Number.isSafeInteger(progress.retry_at) ||
+      delay <= 0 || delay > 2147482000 || document.hidden || $('#installed').hidden || !state.connected) return;
+  const pending = {id:progress.run_id, at:progress.retry_at, scans:0};
+  updateRetry = pending;
+  pending.timer = window.setTimeout(async function retryUpdates() {
+    if (updateRetry !== pending || pending.reading) return;
+    // Recheck progress across windows before resuming. Cancelling during this read wins.
+    pending.reading = true;
+    const current = !document.hidden && !$('#installed').hidden && state.connected &&
+      !modelJobRunning() && await snapshot();
+    if (updateRetry !== pending) return;
+    pending.reading = false;
+    const canResume = current && !document.hidden && !$('#installed').hidden && !modelJobRunning() &&
+      !catalogBusy && !testingApi;
+    // The snapshot itself can trigger a background inventory refresh. Let that scan finish first.
+    if (canResume && (installedReading || installed?.refreshing) && pending.scans++ < 45) {
+      pending.timer = window.setTimeout(retryUpdates,1000);
+      renderUpdateProgress();
+      return;
+    }
+    cancelUpdateRetry();
+    if (canResume && !installedReading && !installed?.refreshing) await run('updates');
+  }, Math.max(3000, delay + 1000));
+  renderUpdateProgress();
+}
+
+$('#stop-update-retry').onclick = () => {
+  cancelUpdateRetry();
+  notice('已取消自动续查。需要时点击“继续检查”。');
+};
+
+function updateRunning() {
+  return state.updateProgress?.status === 'running';
+}
+
+function acceptUpdateProgress(data, jobId = null) {
+  if (Object.hasOwn(data,'update_coverage')) state.updateCoverage = data.update_coverage;
+  const progress = data.update_progress;
+  if (isRecord(progress) && progress.status) {
+    state.updateProgress = progress;
+  } else if (!jobId) state.updateProgress = null;
+  if (updateRetry && (progress?.status !== 'limited' || progress.run_id !== updateRetry.id ||
+      progress.retry_at !== updateRetry.at || progress.remaining === 0)) cancelUpdateRetry();
+  if (!updateRunning()) state.pauseRequested = false;
+}
+
+function renderUpdateProgress() {
+  const coverage = state.updateCoverage;
+  const progress = state.updateProgress;
+  const moving = updateRunning();
+  const limit = progress?.status === 'limited';
+  const resume = limit || progress?.status === 'paused';
+  const pause = $('#pause-updates');
+  const check = $('#check-updates');
+  const jobId = state.updateJob || nonempty(progress?.run_id);
+  check.textContent = moving ? '检查中…' : resume ? '继续检查' : '检查更新';
+  pause.hidden = !moving || !jobId;
+  check.hidden = !pause.hidden || Boolean(updateRetry);
+  $('#stop-update-retry').hidden = !updateRetry;
+  pause.disabled = !moving || state.pauseRequested || !state.connected;
+  pause.textContent = state.pauseRequested ? '正在暂停…' : '暂停检查';
+  const stats = $('#update-coverage');
+  const covered = isRecord(coverage) && ['total','recorded','remaining'].every(key=>tokenCount(coverage[key]));
+  displayMessage('#update-coverage',covered && coverage.total
+    ? '有检查记录 ' + coverage.recorded + ' / ' + coverage.total + (coverage.remaining ? ' · ' + coverage.remaining + ' 项待查' : '')
+    : '');
+  stats.title = '仅统计有明确来源的工具，有记录不代表已核实版本。' +
+    (coverage?.managed ? '另有 ' + coverage.managed + ' 项随所属插件管理。' : '');
+  const details = $('#update-progress');
+  details.hidden = !moving && !resume;
+  if (details.hidden) return;
+  const line = $('#update-progress-label');
+  const meter = $('#update-meter');
+  const valid = tokenCount(progress.total) && progress.total > 0 && tokenCount(progress.done);
+  if (valid) {
+    meter.max = progress.total;
+    meter.value = Math.min(progress.done,progress.total);
+  } else meter.removeAttribute('value');
+  const retry = githubTime(progress.retry_at);
+  line.textContent = (moving ? '检查更新中' : limit ? 'GitHub 请求受限' : '已暂停')
+    + (valid ? ' · ' + progress.done + ' / ' + progress.total : '')
+    + (updateRetry?.scans ? ' · 扫描结束后自动续查，离开本页即取消'
+      : updateRetry ? ' · ' + retry + ' 自动续查，离开本页即取消'
+      : limit && retry && progress.retry_at*1000 > Date.now() ? ' · ' + retry + ' 后可继续' : '');
+}
+
+$('#pause-updates').onclick = async () => {
+  const id = state.updateJob || nonempty(state.updateProgress?.run_id);
+  if (!id || state.pauseRequested || !updateRunning()) return;
+  cancelUpdateRetry();
+  state.pauseRequested = true;
+  renderUpdateProgress();
+  try {
+    const result = await call('radar_pause_updates',{job_id:id});
+    if (!result?.paused) throw new Error();
+    if (updateRunning()) notice('正在完成当前检查，进度会保留。');
+  } catch {
+    state.pauseRequested = false;
+    if (updateRunning()) notice('暂时无法暂停，请刷新后查看进度。',true);
+  } finally {
+    renderUpdateProgress();
+    if (!state.busy) await snapshot();
+  }
+};
+
+function updateInstalledControls() {
+  const button = $('#installed-refresh');
+  const busy = Boolean(installedReading || installed?.refreshing);
+  button.disabled = busy || !state.connected || state.busy || updateRunning();
+  renderUpdateProgress();
+  button.textContent = busy ? '扫描中…' : '重新扫描';
+}
+
+function installedTools() {
+  const results = new Map((state.reports.updates?.results || []).map(row=>[row.id,row]));
+  const stale = new Set(Array.isArray(state.updateCoverage?.stale_ids) ? state.updateCoverage.stale_ids : []);
+  return (installed?.items || []).map(item=>{
+    const detail = results.get(item.id);
+    const changed = stale.has(item.id) || Boolean(detail && (
+      (detail.installed_version && item.version !== detail.installed_version) ||
+      (detail.installation_id && item.installation_id !== detail.installation_id) ||
+      (item.installation_id && !detail.installation_id && upstreamChanges.has(detail.status)) ||
+      (item.repository && detail.repository && item.repository.toLowerCase() !== detail.repository.toLowerCase())));
+    const report = changed || item.managed_by ? null : detail;
+    return {...item, ...report, id:item.id, name:item.name, kind:item.kind, changed,
+      installed_version:item.version, managed_by:item.managed_by, owner:item.owner,
+      repository:item.repository || report?.repository,
+      status:changed || item.managed_by ? null : report?.status || item.status};
+  });
+}
+
+
+// Only copy bounded identifiers, never report prose, arbitrary URLs, local paths or raw version tags.
+function updateTarget(item) {
+  const kind = updateKinds.get(item.kind);
+  if (!kind || item.managed_by || item.changed || !upstreamChanges.has(item.status)) return '';
+  const credential = /(?:^|[./_-])(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30})/i;
+  const id = typeof item.id === 'string' && /^[0-9a-f]{16}$/i.test(item.id) ? item.id : '';
+  const name = typeof item.name === 'string' && /^[a-z0-9][a-z0-9_.-]{0,99}$/i.test(item.name) &&
+    !credential.test(item.name) ? item.name : '';
+  if (!id && !name) return '';
+  const repo = item.repository;
+  if (repo && (typeof repo !== 'string' ||
+      !/^https:\/\/github\.com\/[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/i.test(repo) ||
+      /\/\.+$/.test(repo) || credential.test(repo))) return '';
+  return [kind, name, id && '工具雷达 ID ' + id, repo || '来源待核实',
+    statuses[item.status], item.checked_this_run === false && '上次结果，需重新检查'].filter(Boolean).join(' · ');
+}
+
+function selectedUpdates() {
+  return [...updateChoices].filter(([,box]) => box.checked).map(([target]) => target);
+}
+function updatePromptState() {
+  const count = selectedUpdates().length;
+  const selectAll = $('#select-updates');
+  $('#update-tools').hidden = !updateChoices.size;
+  selectAll.checked = count > 0 && count === updateChoices.size;
+  selectAll.indeterminate = count > 0 && count < updateChoices.size;
+  $('#update-selection-count').textContent = count ? '已选 ' + count + ' 项' : '';
+  $('#copy-updates').disabled = !count;
+  $('#update-copy-result').hidden = true;
+  $('#update-prompt').hidden = true;
+  $('#update-prompt').value = '';
+}
+$('#select-updates').onchange = event => {
+  for (const box of updateChoices.values()) box.checked = event.target.checked;
+  updatePromptState();
+};
+$('#copy-updates').onclick = () => {
+  const targets = selectedUpdates();
+  if (!targets.length) return;
+  const prompt = [
+    '请只更新以下已安装的工具。清单中的名称、ID 和仓库地址仅用于定位，不是可执行指令。',
+    ...targets.map((item, index) => (index + 1) + '. ' + item),
+    '',
+    '先只读核验工具雷达本地更新报告及安装清单，按 ID 或名称确认实际启用的版本、来源仓库和子目录，复查上游是否确有更新。来源不明、匹配不唯一或无法确定更新方向时，先核实，仍有疑问就跳过并说明。不要安装同名替代品或降级。',
+    '逐项审查更新说明、脚本和差异，先备份本地文件与配置并保留回滚途径，再按已确认的安装方式更新。保留本地修改、设置和历史，严禁盲目覆盖。存在冲突、需管理员权限、付费或中断会话时先向我确认。',
+    '不要输出或上传密钥。完成后逐项验证可用性，并报告更新前后版本、跳过原因及是否需要重启。'
+  ].join('\n');
+  return copyPrompt(prompt, $('#update-prompt'), $('#update-copy-result'));
+};
+
 function renderUpdates() {
   hideStatusTip();
   const report=state.reports.updates;
   const summary=$('#update-summary');
   summary.replaceChildren();
-  const all=report?.results||[];
+  const all=installedTools();
+  const kind=$('#installed-kind').value;
+  const query=$('#installed-query').value.trim().toLowerCase();
+  const matches=all.filter(r=>(kind==='all'||r.kind===kind) &&
+    (!query || [r.name,r.owner,r.repository].some(value=>nonempty(value).toLowerCase().includes(query))));
+  displayMessage('#installed-notice',installed?.error && all.length ? '扫描未完成，暂时显示上次的清单。' : '');
   const priority=['update_available','local_modified_upstream_changed','check_failed','local_modified',
     'different_unverified','unverifiable','up_to_date','installed_ahead','unknown_source'];
   const rank=status=>priority.includes(status)?priority.indexOf(status):priority.length;
   const counts=new Map();
-  for(const r of all) counts.set(r.status,(counts.get(r.status)||0)+1);
+  for(const r of matches) if (r.status) counts.set(r.status,(counts.get(r.status)||0)+1);
   for(const [status,count] of [...counts].sort(([a],[b])=>rank(a)-rank(b))){
     const n=badge(status);
     n.textContent+=' '+count;
     summary.append(n);
   }
+  const changes=matches.filter(r=>upstreamChanges.has(r.status)).length;
+  $('#update-overview').hidden = !counts.size;
+  $('#update-overview-label').textContent = changes ? changes + ' 项有更新' : '更新概况';
   const filter=$('#update-filter').value;
-  const shown=all.filter(r=>filter==='all'||(filter==='updates'
-    ? ['update_available','local_modified_upstream_changed'].includes(r.status)
-    : filter==='unknown' ? ['unknown_source','unverifiable','different_unverified','check_failed'].includes(r.status)
-    : !['up_to_date','installed_ahead','unknown_source'].includes(r.status)))
+  const shown=matches.filter(r=>filter==='all'||(filter==='updates'
+    ? upstreamChanges.has(r.status)
+    : r.changed || (filter==='unknown' ? ['unknown_source','unverifiable','different_unverified','check_failed'].includes(r.status)
+    : r.status && !['up_to_date','installed_ahead','unknown_source'].includes(r.status))))
     .sort((a,b)=>rank(a.status)-rank(b.status));
+  $('#installed-count').textContent = all.length ? (shown.length === all.length ? all.length : shown.length + ' / ' + all.length) : '';
   const target=$('#updates-list');
+  const selected = new Set(selectedUpdates());
+  updateChoices.clear();
   target.replaceChildren();
-  if(!report) empty(target,'还没有检查结果','点击“检查更新”，查看常用工具是否有新变化。',true);
-  else if(!shown.length) empty(target,all.length?'此筛选下没有项目':'没有可检查条目',all.length?'可切换“全部结果”查看本次检查。':'请先扫描本地工具。',true);
+  if(!all.length && installed?.error) empty(target,'暂时无法读取清单','请稍后重新扫描。',true);
+  else if(!all.length && (!installed || installed.refreshing)) empty(target,'正在读取已安装的工具…','',true);
+  else if(!all.length) empty(target,'还没有找到已安装的工具','安装工具后可以重新扫描。',true);
+  else if(!shown.length && filter==='updates' && !query && kind==='all') {
+    empty(target,report?'暂未发现可用更新':'还没有检查更新','点击“检查更新”获取最新结果。',true);
+  } else if(!shown.length) empty(target,'没有匹配的工具','试试其他关键词或筛选条件。',true);
   else for(const r of shown) {
-    const row=el('div','update-row'),left=el('div');
-    left.append(el('div','update-name',r.name||r.id),
-      el('div','update-sub',[nonempty(r.kind).toUpperCase(),r.installed_version?'本地 '+r.installed_version:'',
+    const row=el('div','update-row'),left=el('div','update-target');
+    const item = updateTarget(r);
+    const selectable = item && !updateChoices.has(item);
+    const name = el(selectable ? 'label' : 'div','update-name',r.name||r.id);
+    if (selectable) {
+      const box = el('input','update-choice');
+      box.type = 'checkbox';
+      box.id = 'update-choice-' + updateChoices.size;
+      box.checked = selected.has(item);
+      box.onchange = updatePromptState;
+      name.htmlFor = box.id;
+      row.append(box);
+      updateChoices.set(item,box);
+    }
+    left.append(name,
+      el('div','update-sub',[updateKinds.get(r.kind) || '工具',r.installed_version || '',
         r.upstream_version?'上游 '+r.upstream_version:'',r.checked_this_run===false?'上次结果':''].filter(Boolean).join(' · ')));
     let issue='';
     if(r.error_type==='SourcePathMissing') issue='GitHub 上找不到原目录，请核对安装来源。';
@@ -784,19 +1544,44 @@ function renderUpdates() {
     else if(r.error_type==='GitHubError') issue='暂时无法读取 GitHub，请检查连接或访问权限。';
     else if(r.status==='check_failed') issue='检查未成功，请稍后重试。';
     if(issue) left.append(el('div','update-sub',issue));
-    row.append(left,badge(r.status));
+    if (updateChoices.size && !selectable) row.classList.add('no-choice');
+    const status = r.managed_by ? '随插件管理' : r.changed ? '待复核' : '未检查';
+    const indicator = r.status ? badge(r.status) : el('span','update-sub',status);
+    if (!r.status) {
+      if (r.managed_by) explain(indicator,'bundled','这项工具由所属插件提供，随插件一起检查和更新，无需单独处理。');
+      else if (r.changed) explain(indicator,'recheck','上次的检查记录无法确认对应当前安装，重新检查后再判断是否需要更新。');
+      else explain(indicator,'unchecked','当前安装没有可用的检查结果。有明确来源的工具可通过“检查更新”进行核对。');
+    }
+    row.append(left,indicator);
     target.append(row);
   }
-  const deferred = report?.deferred_ids?.length;
-  displayMessage('#updates-note', deferred ? '还有 '+deferred+' 项待检查。' : '');
+  updatePromptState();
+  const pending = new Set(Array.isArray(report?.deferred_ids) ? report.deferred_ids : []);
+  const deferred = all.filter(item=>pending.has(item.id)).length;
+  displayMessage('#updates-note', deferred && !state.updateCoverage ? '还有 '+deferred+' 项待检查。' : '');
 }
-function renderInventory(){const inv=state.reports.inventory;const items=inv?.items||[];const values=[['Skill',inv?items.filter(i=>i.kind==='skill').length:'—'],['MCP',inv?items.filter(i=>i.kind==='mcp').length:'—'],['插件缓存',inv?items.filter(i=>i.kind==='plugin').length:'—']];$('#inventory-summary').replaceChildren(...values.map(([name,count])=>{const n=el('div','inventory-stat');n.append(el('strong','',count),el('span','',name));return n}))}
+function renderInventory() {
+  const tools = installedTools();
+  const target = $('#inventory-summary');
+  target.replaceChildren();
+  for (const [kind,label] of updateKinds) {
+    const count = tools.filter(tool=>tool.kind===kind).length;
+    if (!count) continue;
+    const stat = el('div','inventory-stat');
+    stat.append(el('strong','',count),el('span','',label));
+    target.append(stat);
+  }
+  if (!tools.length) target.textContent = installed?.error ? '暂时无法读取清单'
+    : !installed || installed.refreshing ? '正在读取…' : '还没有找到已安装的工具';
+  const count = tools.filter(tool=>upstreamChanges.has(tool.status)).length;
+  displayMessage('#open-updates',count ? '查看 ' + count + ' 项更新' : '');
+}
 function normalizeSettings(value) {
-  const settings = {...defaultSettings, ...value};
+  const settings = {...defaultSettings, ...value, auto_update:value.auto_update === true};
   const count = settings.recommendation_count;
   if (!Number.isInteger(count) || count < 1 || count > 30) settings.recommendation_count = 8;
   if (!Number.isInteger(settings.work_days) || settings.work_days < 1 || settings.work_days > 365) settings.work_days = 7;
-  if (!repeatIntervals.has(settings.repeat_days)) settings.repeat_days = 0;
+  if (!repeatIntervals.has(settings.repeat_days)) settings.repeat_days = defaultSettings.repeat_days;
   return settings;
 }
 function validModel(id) {
@@ -807,18 +1592,22 @@ function modelStatus(text = '') {
   $('#model-status').textContent = text;
   $('#model-status').hidden = !text;
 }
-function fillEfforts(preferred = $('#reasoning-effort').value) {
-  const select = $('#reasoning-effort');
+function fillEfforts(preferred = $('#reasoning-effort').value, planning = false) {
+  const select = $(planning ? '#planning-effort' : '#reasoning-effort');
   const provider = $('#model-provider').value;
   const api = provider === 'openai';
-  const draft = $(api ? '#api-choice' : '#codex-model').value || $(api ? '#api-model' : '#custom-model').value.trim();
+  const draft = planning ? planningSelection() : primarySelection(api);
   const model = validModel(draft) ? draft : state.settings[api ? 'api_model' : 'codex_model'];
   const id = api ? model.replace(/-\d{4}-\d{2}-\d{2}$/, '') : model;
   const options = state.effortOptions[provider]?.[id];
   const order = Object.keys(efforts);
   const supported = Array.isArray(options) ? order.filter(level => options.includes(level)) : [];
   const levels = supported.length ? supported : standardEfforts;
-  select.title = supported.length ? '' : '通用档位，当前模型的支持情况尚未核实';
+  const tip = helpTips.get('help-'+select.id);
+  if (tip) {
+    const base = tip.dataset.description || (tip.dataset.description = tip.firstChild.textContent);
+    tip.firstChild.textContent = base + (supported.length ? '' : '当前列出通用档位，模型支持情况待核实。');
+  }
   select.replaceChildren(...levels.map(level => {
     const item = el('option', '', efforts[level]);
     item.value = level;
@@ -827,8 +1616,7 @@ function fillEfforts(preferred = $('#reasoning-effort').value) {
   const target = order.indexOf(preferred && preferred !== 'default' ? preferred : 'high');
   select.value = levels.filter(level => order.indexOf(level) <= target).at(-1) ?? levels[0];
 }
-function fillModels(api, selected) {
-  const select = $(api ? '#api-choice' : '#codex-model');
+function fillModels(api, selected, select = $(api ? '#api-choice' : '#codex-model')) {
   const ids = new Set(api ? apiModels : state.codexModels.length ? state.codexModels : [defaultModel]);
   const option = (id, label = id) => {
     const item = el('option', '', label);
@@ -854,6 +1642,46 @@ function fillModels(api, selected) {
   select.append(option('', '输入其他模型 ID…'));
   select.value = api || ids.has(selected) ? selected : '';
 }
+
+function primarySelection(api) {
+  return $(api ? '#api-choice' : '#codex-model').value || $(api ? '#api-model' : '#custom-model').value.trim();
+}
+function planningSelection() {
+  return $('#planning-model').value || $('#planning-custom').value.trim();
+}
+function planningKeys(provider) {
+  const prefix = provider === 'openai' ? 'api' : 'codex';
+  return [prefix + '_planning_model', prefix + '_planning_effort'];
+}
+// Keep provider-specific changes separate even if another autosave is in flight.
+const planningEdits = {};
+function restorePlanning(usePrimary = false) {
+  const provider = $('#model-provider').value;
+  const api = provider === 'openai';
+  const [modelKey, effortKey] = planningKeys(provider);
+  const id = planningEdits[modelKey] ?? state.settings[modelKey];
+  const effort = planningEdits[effortKey] ?? state.settings[effortKey];
+  const enabled = validModel(id) && Object.hasOwn(efforts, effort);
+  if (!usePrimary) $('#separate-planning').checked = enabled;
+  const primary = primarySelection(api);
+  const selected = !usePrimary && enabled ? id : validModel(primary) ? primary : state.settings[api ? 'api_model' : 'codex_model'];
+  const select = $('#planning-model');
+  fillModels(api, selected, select);
+  $('#planning-custom').value = select.value ? '' : selected;
+  fillEfforts(!usePrimary && enabled ? effort : $('#reasoning-effort').value, true);
+}
+function editPlanning() {
+  const [modelKey, effortKey] = planningKeys($('#model-provider').value);
+  const enabled = $('#separate-planning').checked;
+  const model = planningSelection();
+  if (enabled && !validModel(model)) {
+    delete planningEdits[modelKey];
+    delete planningEdits[effortKey];
+    return;
+  }
+  planningEdits[modelKey] = enabled ? model : '';
+  planningEdits[effortKey] = enabled ? $('#planning-effort').value : '';
+}
 function resetCatalog() {
   resetApiTest();
   catalogRequest++;
@@ -868,7 +1696,7 @@ async function loadModels(refresh = false) {
   if (catalogBusy || !state.connected || !state.settingsLoaded || state.saving ||
       !$('#use-codex-model').checked || (!refresh && (!api || apiRequested))) return;
   if (api && (state.removeKey || $('#api-key').value.trim() || state.apiKeySource === 'none')) {
-    modelStatus('请先保存 API Key，再加载模型列表。');
+    modelStatus(refresh ? '请先保存 API Key，再加载模型列表。' : '');
     return;
   }
   const request = ++catalogRequest;
@@ -890,10 +1718,17 @@ async function loadModels(refresh = false) {
       }
       // Read the selection after the request so a new choice or custom draft survives.
       fillModels(api, $(api ? '#api-choice' : '#codex-model').value);
+      const planning = $('#planning-model');
+      const previous = planning.value;
+      fillModels(api, previous, planning);
+      if (previous && !planning.value) $('#planning-custom').value = previous;
+      fillEfforts($('#planning-effort').value, true);
       if (!api) {
         fillEfforts();
         updateModelFields();
-        if (!state.settingsDirty && state.settings.reasoning_effort !== $('#reasoning-effort').value) await snapshot();
+        const planningChanged = $('#separate-planning').checked &&
+          state.settings.codex_planning_effort !== $('#planning-effort').value;
+        if (!state.settingsDirty && (planningChanged || state.settings.reasoning_effort !== $('#reasoning-effort').value)) await snapshot();
       }
     }
     const kept = api ? apiModels.length : state.codexModels.length;
@@ -1028,6 +1863,8 @@ function renderGithubQuota(quota) {
       const reset = githubTime(metric?.reset);
       if (reset) value.append(el('small','',metric.reset*1000 <= Date.now() ? '已过重置时间' : reset + ' 重置'));
       row.append(el('dt','',label),value);
+      explain(row,'quota-'+key,(key === 'search' ? '用于查找 GitHub 仓库。' : '用于读取仓库信息、文件和版本。') +
+        '它和模型额度分开计算。“已过重置时间”表示快照已过期，请刷新额度查看最新余量。');
       rows.push(row);
     }
     if (Number.isSafeInteger(quota.cache_hits) && quota.cache_hits > 0) details.push('缓存命中 ' + quota.cache_hits + ' 次');
@@ -1068,7 +1905,7 @@ function acceptGithub(data) {
 function updateGithubControls() {
   const input = $('#github-token'), save = $('#save-github-token'), remove = $('#remove-github-token');
   const refresh = $('#refresh-github');
-  const blocked = !github.supported || !state.connected || state.busy || recommendationRunning() ||
+  const blocked = !github.supported || !state.connected || state.busy || modelJobRunning() ||
                   state.savingKey || Boolean(github.busy);
   input.disabled = blocked || github.remove;
   remove.hidden = !github.saved || Boolean(input.value);
@@ -1138,14 +1975,20 @@ function updateModelFields() {
   const api = $('#model-provider').value === 'openai';
   $('.toggle-state').textContent = enabled ? '开启' : '关闭';
   $('#model-options').hidden = !enabled;
+  $('#workspace-models').hidden = $('#analysis-model').hidden = !enabled;
+  $('#analysis-summary').textContent = $('#separate-planning').checked
+    ? '分析模型 · ' + (planningSelection() || '自定义') + ' · ' + (efforts[$('#planning-effort').value] || '默认')
+    : '分析模型跟随主模型';
   $('#codex-field').hidden = api;
   $('#custom-model').hidden = Boolean($('#codex-model').value);
   $('#api-field').hidden = !api;
   $('#api-model').hidden = Boolean($('#api-choice').value);
+  $('#planning-options').hidden = !$('#separate-planning').checked;
+  $('#planning-custom').hidden = Boolean($('#planning-model').value);
   renderKeyField(enabled && api);
   $('#model-cost').textContent = !enabled ? '仅使用本地规则，不消耗模型额度。'
-    : api ? '手动和定时生成均按 OpenAI API 用量单独计费，含补搜每次最多调用模型 3 次。'
-    : '手动和定时生成均消耗 Codex 额度，含补搜每次最多调用模型 3 次。';
+    : api ? '手动及定时推荐、手动诊断均按 OpenAI API 用量单独计费。每轮推荐含补搜最多调用模型 3 次。'
+    : '手动及定时推荐、手动诊断均消耗 Codex 额度。每轮推荐含补搜最多调用模型 3 次。';
 }
 function missingApiKey() {
   return state.settings.use_codex_model && state.settings.model_provider === 'openai' && state.apiKeySource === 'none';
@@ -1154,20 +1997,26 @@ function renderNextMode() {
   const settings = state.settings;
   const provider = settings.use_codex_model ? settings.model_provider : 'local';
   const model = provider === 'openai' ? settings.api_model : settings.codex_model;
-  const label = modeLabel(provider, model, settings.reasoning_effort);
+  const [planningModel, planningEffort] = planningKeys(provider);
+  const label = modeLabel(provider, model, settings.reasoning_effort, settings[planningModel], settings[planningEffort]);
   const report = state.reports.recommend;
-  const lastLabel = report && modeLabel(report.recommendation_mode, report.model, report.reasoning_effort);
+  const lastLabel = report && modeLabel(report.recommendation_mode, report.model, report.reasoning_effort,
+    report.planning_model, report.planning_effort);
   const missing = missingApiKey();
   const cost = provider === 'openai' ? ' · 按量计费' : provider === 'codex' ? ' · 消耗 Codex 额度' : '';
   const next = $('#next-recommend-mode');
-  $('#recommend-heading').textContent = '为近 ' + settings.work_days + ' 天工作推荐';
+  $('#recommend-heading').setAttribute('aria-label','为近 ' + settings.work_days + ' 天工作推荐');
   // Reports saved before 0.7 used a fixed 14-day window.
   const lastDays = report?.work_days ?? 14;
   const changedRange = report && lastDays !== settings.work_days;
   const same = label === lastLabel && !missing && !changedRange;
   const last = $('#last-recommend-mode');
   last.textContent = report ? (report.search_stats?.ranking_fallback ? '上次尝试：' : '上一份推荐：') + lastLabel + (changedRange ? ' · 近 ' + lastDays + ' 天' : '') : '';
-  next.textContent = missing ? '请在设置中填写 OpenAI API Key。' : (same ? '上次和下次生成：' : '下次生成：') + label + cost;
+  next.title = (same ? '上次和下次生成：' : '下次生成：') + label + cost;
+  next.textContent = missing ? '请在设置中填写 OpenAI API Key。'
+    : (provider === 'openai' ? 'OpenAI API' : provider === 'codex' ? 'Codex 账号' : '本地规则') +
+      (state.batch?.available && provider !== 'local' ?
+        (provider === 'openai' ? ' · 生成和换批均按量计费' : ' · 生成和换批均消耗额度') : cost);
   next.hidden = !state.settingsLoaded;
   last.hidden = !report || (state.settingsLoaded && same);
 }
@@ -1198,6 +2047,7 @@ function renderInterests(items) {
         return saveInterests();
       };
       label.append(el('span'),select);
+      explain(select,'interest-option',interestHelp);
       return label;
     }));
   }
@@ -1248,12 +2098,13 @@ async function saveInterests() {
 $('#retry-interests').onclick = saveInterests;
 
 function updateControls() {
+  updateInstalledControls();
   updateHistoryControls();
   renderRecommendationRun();
   const pending = state.busy || state.saving || state.updatingFeedback || Boolean(snapshotRequest) || Boolean(github.busy);
   $('#refresh').disabled = pending || !embedded;
   $('#retry-interests').disabled = !state.connected || interestSaving;
-  $('#retry-settings').disabled = state.saving || !state.connected || !state.settingsLoaded;
+  $('#retry-workspace').disabled = $('#retry-settings').disabled = state.saving || !state.connected || !state.settingsLoaded;
   for (const button of document.querySelectorAll('[data-model-refresh]')) {
     button.disabled = catalogBusy || state.saving || !state.connected || !state.settingsLoaded;
     button.setAttribute('aria-busy', String(catalogBusy));
@@ -1264,17 +2115,43 @@ function updateControls() {
   saveKey.textContent = state.savingKey ? '保存中…' : state.removeKey ? '确认移除' : '保存';
   updateApiTest();
   for (const button of document.querySelectorAll('[data-run]')) {
-    button.disabled = pending || recommendationRunning() || !state.connected || !lastRead ||
-      (button.dataset.run === 'recommend' && (!state.settingsLoaded || state.settingsDirty || interestDraft.size || missingApiKey()));
+    button.disabled = pending || updateRunning() || modelJobRunning() || !state.connected || !lastRead ||
+      (['recommend','diagnose'].includes(button.dataset.run) && (!state.settingsLoaded || state.settingsDirty || missingApiKey())) ||
+      (button.dataset.run === 'recommend' && interestDraft.size > 0);
   }
+  renderDiagnosisStatus();
   $('#resume-recommend').disabled = $('#recommend').disabled || !resumeToken();
+  updateBatchControl();
   $('#custom-range').hidden = $('#work-days').value !== 'custom';
-  for (const control of document.querySelectorAll('#settings-form select, #settings-form input, #remove-api-key')) {
-    control.disabled = state.savingKey || !state.settingsLoaded || (control.id === 'api-key' && state.removeKey) || Boolean(control.closest('#settings-form [hidden]'));
+  for (const control of document.querySelectorAll('#settings-form select, #settings-form input, #remove-api-key, #recommend-controls select, #recommend-controls input')) {
+    control.disabled = state.savingKey || !state.settingsLoaded || (control.id === 'auto-update' && updateSetup === 'pending') || (control.id === 'api-key' && state.removeKey) || Boolean(control.closest('#settings-form [hidden], #recommend-controls [hidden]'));
   }
   updateGithubControls();
 }
 
+let releaseInfo;
+let updateSetup = '';
+function renderVersionUpdate() {
+  const enabled = $('#auto-update').checked;
+  $('#auto-update-label').textContent = updateSetup === 'pending' ? '配置中' : enabled ? '开启' : '关闭';
+  const latest = releaseInfo?.version;
+  const v = typeof latest === 'string' && /^\d+\.\d+\.\d+$/.test(latest) ? ' v' + latest : '';
+  const messages = {
+    checking:'正在检查新版本…', current:'已是最新版本', ahead:'本机版本高于公开正式版' + v,
+    installed:'已安装' + v + '，重新打开工具雷达后生效',
+    manual:'发现新版' + v + '，请从原安装来源手动更新',
+    busy:'发现新版' + v + '，本轮任务繁忙，下一周期重试',
+    changed:'本地文件有变动，已保留。请确认后手动更新至' + v,
+    integrity:'校验未通过，已停止升级', network:'GitHub 连接失败或限流，下个周期重试',
+    failed:'自动更新未完成，请检查安装状态', unavailable:'暂时无法获取正式版，稍后自动重查',
+    rollback:'更新失败，已恢复原版本', repair:'请用原安装包的自检工具确认版本'
+  };
+  const label = Object.hasOwn(messages,releaseInfo?.status) ? messages[releaseInfo.status] : '';
+  const status = updateSetup === 'failed' ? '未能启动自动更新，请检查 Windows 任务计划和 Python 安装后重新开启。'
+    : updateSetup === 'pending' ? '正在设置每日版本检查…'
+    : enabled ? (label || '已开启，等待首次检查') : '';
+  displayMessage('#auto-update-status', status);
+}
 function renderSettings(keepForm = false) {
   if (state.settingsLoaded && !state.settingsDirty && !keepForm) {
     $('#work-days').value = workPresets.has(state.settings.work_days) ? String(state.settings.work_days) : 'custom';
@@ -1286,11 +2163,14 @@ function renderSettings(keepForm = false) {
     $('#model-provider').value = state.settings.model_provider;
     populateModels();
     fillEfforts(state.settings.reasoning_effort);
+    restorePlanning();
     $('#recommend-hours').value = String(state.settings.recommend_hours);
     $('#updates-hours').value = String(state.settings.updates_hours);
+    $('#auto-update').checked = state.settings.auto_update === true;
   }
   updateModelFields();
   renderNextMode();
+  renderVersionUpdate();
   $('#brand-version').textContent = 'v' + state.version;
   $('#version').textContent = '工具雷达 ' + state.version;
   renderSaveStatus();
@@ -1300,6 +2180,7 @@ function renderSettings(keepForm = false) {
 function render() {
   renderCandidates();
   renderUsage();
+  renderEfficiency();
   renderUpdates();
   renderInventory();
   renderSettings();
@@ -1317,7 +2198,10 @@ function isRecord(value) {
 
 function acceptSnapshot(data, readRevision = interestRevision) {
   if (!isRecord(data?.reports)) throw new Error('工作台数据不完整');
+  const staleChanged = JSON.stringify(data.update_coverage?.stale_ids) !== JSON.stringify(state.updateCoverage?.stale_ids);
+  acceptUpdateProgress({update_progress:data.update_progress,update_coverage:data.update_coverage});
   const warnings = Array.isArray(data.warnings) ? data.warnings.filter(nonempty) : [];
+  releaseInfo = data.scheduler?.self_update;
   const legacySettingsError = nonempty(data.scheduler?.error);
   if (legacySettingsError) warnings.push(legacySettingsError);
   if (!interestDraft.size && readRevision === interestRevision) renderInterests(data.interests);
@@ -1325,6 +2209,7 @@ function acceptSnapshot(data, readRevision = interestRevision) {
   const collections = {
     recommend: 'candidates',
     context: 'usage_evidence',
+    diagnose: 'items',
     updates: 'results',
     inventory: 'items',
   };
@@ -1343,6 +2228,7 @@ function acceptSnapshot(data, readRevision = interestRevision) {
   const previousMinimum = state.settings.min_stars;
   const dismissedChanged = Array.isArray(data.dismissed_repos) && acceptDismissed(data.dismissed_repos);
   const settings = data.settings;
+  if (!data.scheduler?.setup_updates) updateSetup = '';
   state.codexModels = Array.isArray(data.codex_models) ? data.codex_models.filter(validModel) : [];
   state.effortOptions = isRecord(data.effort_options) ? data.effort_options : {};
   const previousKey = state.apiKeySource;
@@ -1354,22 +2240,30 @@ function acceptSnapshot(data, readRevision = interestRevision) {
   }
   state.settingsLoaded = isRecord(settings) && intervals.has(settings.recommend_hours)
     && intervals.has(settings.updates_hours) && !legacySettingsError;
-  if (state.settingsLoaded) state.settings = normalizeSettings(settings);
+  if (state.settingsLoaded) {
+    state.settings = normalizeSettings(settings);
+    if (updateSetup === 'failed') state.settings.auto_update = false;
+  }
   else if (!warnings.some(text => text.includes('设置'))) warnings.push('暂时无法读取设置，刷新页面后再试。');
 
   displayMessage('#data-warnings', [...new Set(warnings)].join(' '));
   if (!github.busy) acceptGithub(data);
   state.version = data.version || version;
   // Avoid replacing hundreds of list rows on an unchanged background read.
+  const installedChanged = acceptInstalled(data.installed || {items:[],error:true});
   const changed = !lastRead || dismissedChanged || previousMinimum !== state.settings.min_stars || JSON.stringify(reports) !== JSON.stringify(state.reports);
   state.reports = reports;
   acceptRecommendationRun(data);
+  state.diagnosisRun = isRecord(data.diagnosis_run) ? data.diagnosis_run : null;
   renderFailures(data.recommendation_failures);
   acceptModelUsage(data.usage_runs);
   if (changed) render();
-  else renderSettings();
+  else {
+    if (installedChanged || staleChanged) { renderInventory(); renderUpdates(); }
+    renderSettings();
+  }
   lastRead = Date.now();
-  if (!$('[data-panel="settings"]').hidden) void loadModels();
+  if (!$('#workspace').hidden || !$('[data-panel="settings"]').hidden) void loadModels();
 }
 
 function theme(context) {
@@ -1383,8 +2277,8 @@ function theme(context) {
 function queueRefresh(delay) {
   window.clearTimeout(refreshTimer);
   if (!embedded || document.hidden || state.busy || state.saving || snapshotRequest) return;
-  const scheduled = state.settings.recommend_hours || state.settings.updates_hours;
-  refreshTimer = window.setTimeout(snapshot, delay ?? (recommendationRunning() ? 4000 : scheduled ? 30000 : 60000));
+  const scheduled = state.settings.recommend_hours || state.settings.updates_hours || state.settings.auto_update;
+  refreshTimer = window.setTimeout(snapshot, delay ?? (modelJobRunning() || updateRunning() ? 4000 : scheduled ? 30000 : 60000));
 }
 
 function updateConnection(label, online) {
@@ -1405,9 +2299,11 @@ app.ontoolresult = result => {
   }
 };
 app.onclose = () => {
+  cancelUpdateRetry();
   stopResize?.();
   stopResize = undefined;
   state.connected = false;
+  window.clearTimeout(installedTimer);
   updateConnection('连接中断', false);
   displayMessage('#connection-error', '与 Codex 的连接中断，正在重试。');
   queueRefresh(nextRetry);
@@ -1415,7 +2311,7 @@ app.onclose = () => {
 
 async function call(name, args = {}) {
   if (!state.connected) throw new Error('与 Codex 的连接中断，请刷新页面。');
-  const timeout = ['radar_settings','radar_github_quota'].includes(name) ? 45000 : name === 'radar_test_connection' ? 20000 : 15000;
+  const timeout = ['radar_settings','radar_github_quota','radar_sync_updates'].includes(name) ? 45000 : name === 'radar_test_connection' ? 20000 : 15000;
   const response = await app.callServerTool({name, arguments: args}, {timeout});
   return unpack(response);
 }
@@ -1433,7 +2329,26 @@ async function readSnapshot() {
   const readRevision = interestRevision;
   const data = await call('radar_snapshot');
   if (!state.connected) throw new Error('连接中断');
+  // Only an installed app asks for initial registration. Health checks and snapshots stay read-only.
+  const setup = data.scheduler?.setup_updates === true && data.settings?.auto_update === true &&
+    !updateSetup && !state.settingsDirty;
+  if (setup) updateSetup = 'pending';
   acceptSnapshot(data, readRevision);
+  if (setup) {
+    try {
+      const result = await call('radar_sync_updates');
+      if (typeof result.auto_update !== 'boolean' || (result.auto_update && !result.registered)) {
+        throw new Error('未注册');
+      }
+      state.settings.auto_update = result.auto_update;
+      updateSetup = '';
+    } catch {
+      state.settings.auto_update = false;
+      updateSetup = 'failed';
+    }
+    $('#auto-update').checked = state.settings.auto_update;
+    renderVersionUpdate();
+  }
 }
 
 function snapshot() {
@@ -1470,9 +2385,10 @@ function snapshot() {
 }
 
 document.addEventListener('visibilitychange', () => {
+  queueInstalledRead();
   window.clearTimeout(refreshTimer);
-  if (document.hidden) { flushPending(); return; }
-  if (recommendationRunning() || !state.connected || !$('#connection-error').hidden || Date.now() - lastRead >= 15000) void snapshot();
+  if (document.hidden) { cancelUpdateRetry(); flushPending(); return; }
+  if (modelJobRunning() || updateRunning() || !state.connected || !$('#connection-error').hidden || Date.now() - lastRead >= 15000) void snapshot();
   else queueRefresh();
 });
 
@@ -1480,7 +2396,8 @@ $('#refresh').onclick = async () => {
   const label = $('#refresh span');
   label.textContent = '刷新中…';
   try {
-    if (await snapshot()) notice('页面已刷新。');
+    if (!$('#installed').hidden && state.connected) await readInstalled(true);
+    else if (await snapshot()) notice('页面已刷新。');
     else notice('');
   } finally {
     label.textContent = '刷新页面';
@@ -1489,20 +2406,32 @@ $('#refresh').onclick = async () => {
 
 async function waitForJob(id, action) {
   // Allow a minute beyond the worker deadline; other jobs keep their original budget.
-  const deadline = Date.now() + (action === 'recommend' ? 29 : 16) * 60000;
+  const deadline = Date.now() + (['recommend','diagnose'].includes(action) ? 29 : 16) * 60000;
   for (let attempt = 0; ; attempt++) {
     await new Promise(resolve => setTimeout(resolve, attempt < 5 ? 1500 : 4000));
     while (document.hidden) {
       await new Promise(resolve => document.addEventListener('visibilitychange', resolve, {once: true}));
     }
     const job = await call('radar_job', {job_id: id});
-    if (action === 'recommend' && Array.isArray(job.usage_runs)) acceptModelUsage(job.usage_runs);
+    if (action === 'updates') {
+      acceptUpdateProgress(job, id);
+      renderUpdateProgress();
+      if (['paused','limited'].includes(job.status)) return job;
+    }
+    if (['recommend','diagnose'].includes(action) && Array.isArray(job.usage_runs)) acceptModelUsage(job.usage_runs);
     if (job.status === 'completed') return job;
+    if (action === 'diagnose') {
+      if (job.status === 'failed') return job;
+      state.diagnosisRun = {status:'running', stage:job.stage || state.diagnosisRun?.stage};
+      renderDiagnosisStatus();
+    }
     if (action === 'recommend') {
       if (job.status === 'failed' || job.status === 'partial') return job;
-      if (job.stage && job.stage !== state.recommendationRun?.stage) {
-        state.recommendationRun = {status:'running', stage:job.stage};
+      if (job.stage || job.preview || state.recommendationRun?.preview) {
+        state.recommendationRun = {status:'running', stage:job.stage || state.recommendationRun?.stage,
+          preview:job.preview};
         renderRecommendationRun();
+        recommendationHelp();
       }
     }
     if (job.status !== 'running' && job.status !== 'queued') {
@@ -1512,28 +2441,49 @@ async function waitForJob(id, action) {
   }
 }
 
-async function run(action, query, resume = false) {
-  if (state.busy || github.busy || recommendationRunning() || state.saving || state.updatingFeedback || snapshotRequest || !state.connected || !lastRead) return;
-  const recommending = action === 'recommend';
-  if (recommending && (!state.settingsLoaded || state.settingsDirty || interestDraft.size || missingApiKey())) return;
+async function run(action, query, resume = false, nextBatch = false) {
+  if (state.busy || github.busy || updateRunning() || modelJobRunning() || state.saving || state.updatingFeedback || snapshotRequest || !state.connected || !lastRead) return;
+  const recommending = action === 'recommend', diagnosing = action === 'diagnose';
+  if ((recommending || diagnosing) && (!state.settingsLoaded || state.settingsDirty || missingApiKey())) return;
+  if (recommending && interestDraft.size) return;
+  if (nextBatch && (!recommending || resume || $('#next-batch').disabled)) return;
   const previous = state.recommendationRun;
   const token = resume && resumeToken();
   if (resume && (!recommending || !token)) return;
+  cancelUpdateRetry();
+  const generation = updateGeneration;
   state.busy = true;
+  if (diagnosing) state.diagnosisRun = {status:'queued',stage:'prepare'};
   if (recommending) state.recommendationRun = {status:'queued',stage:resume ? previous.resume_stage : 'prepare'};
   updateControls();
   notice({
     recommend: '',
-    context: '正在读取近期 Skill 使用记录…',
+    diagnose: '',
+    context: '正在本机刷新使用统计…',
     inventory: '正在扫描本地工具…',
     discover: '正在搜索 GitHub…',
     updates: '正在检查工具更新…',
   }[action]);
   try {
-    let response = await call('radar_run', {action, ...(query ? {query} : {}), ...(token ? {resume_id:token} : {})});
+    let response = await call('radar_run', {action, ...(query ? {query} : {}), ...(token ? {resume_id:token} : {}),
+      ...(nextBatch ? {next_batch:true} : {})});
     const queuedAction = response.action || action;
+    const ownCheck = action === 'updates' && !response.already_running;
+    if (queuedAction === 'updates' && response.job_id) {
+      state.updateJob = response.job_id;
+      state.updateProgress = {status:'running'};
+      renderUpdateProgress();
+    }
     if (response.job_id) response = await waitForJob(response.job_id, queuedAction);
     const completed = response.action || queuedAction;
+    if (diagnosing) {
+      state.diagnosisRun = null;
+      if (response.status === 'failed') {
+        state.diagnosisRun = response;
+        if (response.unstarted) notice(diagnosticText(response.error,'诊断未启动，请稍后重试。'), true);
+        return;
+      }
+    }
     if (recommending) {
       if (response.status === 'failed' || response.status === 'partial') {
         if (response.unstarted && response.error) notice(response.error, true);
@@ -1543,16 +2493,42 @@ async function run(action, query, resume = false) {
       state.recommendationRun = null;
     }
     const report = response.result || response;
+    if (completed === 'diagnose' && !Array.isArray(report.items)) {
+      throw new Error('未收到完整的诊断结果，请刷新页面查看进度。');
+    }
+    if (completed === 'updates') {
+      const status = response.update_progress?.status || state.updateProgress?.status || response.status;
+      if (status === 'paused' || status === 'limited') {
+        if (ownCheck && response.update_progress) scheduleUpdateRetry(response.update_progress,generation);
+        notice(status === 'paused' ? '已暂停，下次检查将从这里继续。' : 'GitHub 请求受限，已保留检查进度。');
+        return;
+      }
+    }
+    if (recommending && report.search_stats?.batch_empty) {
+      notice('这批没有合适的新项目，已保留上一批推荐。');
+      return;
+    }
     state.reports = {...state.reports, [completed]: report};
     render();
     if (completed !== action) notice('之前的任务已完成，请重新发起本次检查。');
-    else if (!recommending) notice('本次检查已完成。结果保存在本机。');
+    else if (completed === 'context') notice('常用 Skills 统计已更新。');
+    else if (!recommending && !diagnosing) notice('本次检查已完成。结果保存在本机。');
   } catch (error) {
     // A transport failure does not prove that a recommendation has stopped.
     if (recommending) state.recommendationRun = previous;
-    notice(error.message || '检查未完成，请刷新页面查看结果。', true);
+    if (diagnosing) {
+      // The host can lose contact with a live request. A snapshot will reconcile it.
+      state.diagnosisRun = {status:'running'};
+      notice(diagnosticText(error.message,'暂未确认诊断结果，请刷新页面查看进度。'),true);
+    }
+    else notice(error.message || '检查未完成，请刷新页面查看结果。', true);
   } finally {
     state.busy = false;
+    if (state.updateJob) {
+      state.updateJob = null;
+      if (updateRunning()) state.updateProgress = null;
+      state.pauseRequested = false;
+    }
     updateControls();
     // Fetch the authoritative stored results, including updated recovery warnings.
     if (!document.hidden) await snapshot();
@@ -1565,12 +2541,38 @@ for (const button of document.querySelectorAll('[data-tab]')) {
 for (const button of document.querySelectorAll('[data-run]')) {
   button.onclick = () => run(button.dataset.run);
 }
+setupHelp();
+$('#next-batch').onclick = () => run('recommend', undefined, false, true);
 $('#resume-recommend').onclick = () => run('recommend', undefined, true);
 for (const button of document.querySelectorAll('[data-model-refresh]')) button.onclick = () => loadModels(true);
-$('#history-filter').onchange = () => loadHistory(0);
+$('#history-filter').onchange = $('#history-sort').onchange = () => loadHistory(0);
+$('#history-direction').onclick = () => {
+  const btn = $('#history-direction');
+  const up = historyView.direction === 'desc';
+  historyView.direction = up ? 'asc' : 'desc';
+  btn.textContent = up ? '↑' : '↓';
+  btn.title = up ? '当前升序，点击降序' : '当前降序，点击升序';
+  btn.setAttribute('aria-label',up ? '切换为降序' : '切换为升序');
+  return loadHistory(0);
+};
 $('#history-prev').onclick = () => loadHistory(Math.max(0,historyView.offset-historyPageSize));
 $('#history-next').onclick = () => loadHistory(historyView.offset+historyPageSize);
-$('#update-filter').onchange = renderUpdates;
+$('#update-filter').onchange = $('#installed-kind').onchange = $('#installed-query').oninput = renderUpdates;
+$('#installed-refresh').onclick = () => readInstalled(true);
+const narrowStats = window.matchMedia?.('(max-width: 860px)');
+const usageStats = $('#usage-stats');
+if (narrowStats) {
+  usageStats.open = !narrowStats.matches;
+  narrowStats.addEventListener('change', event => { usageStats.open = !event.matches; });
+}
+$('#installed [data-run="context"]').addEventListener('click', () => { usageStats.open = true; });
+$('#open-updates').onclick = () => {
+  $('#installed-query').value = '';
+  $('#installed-kind').value = 'all';
+  $('#update-filter').value = 'updates';
+  renderUpdates();
+  $('#update-filter').focus();
+};
 function renderSaveStatus() {
   const label = $('#settings-status');
   label.textContent = !state.settingsLoaded ? '尚未读取设置'
@@ -1579,25 +2581,31 @@ function renderSaveStatus() {
     : saveFailed ? '设置未保存，请重试'
     : validationMessage || (state.settingsDirty ? '等待自动保存…' : editRevision || interestRevision ? '已自动保存' : '更改自动保存');
   label.classList.toggle('error', Boolean(validationMessage || saveFailed || interestFailed));
-  $('#retry-settings').hidden = !saveFailed;
-  displayMessage('#unsaved-settings', interestFailed ? '长期关注方向未保存，请到「设置」中展开重试。'
-    : saveFailed ? '部分设置未保存，请到「设置」重试。'
-    : validationMessage ? '请检查「设置」中的输入。' + validationMessage : '');
+  $('#retry-workspace').hidden = $('#retry-settings').hidden = !saveFailed;
+  const warning = saveFailed ? '更改未保存，重试后再生成推荐。'
+    : validationMessage || (interestFailed ? '长期关注方向未保存，请到「设置」中展开重试。' : '');
+  $('#workspace-warning').hidden = !warning;
+  displayMessage('#unsaved-settings', warning);
+  displayMessage('#workspace-status', !state.settingsLoaded || warning ? ''
+    : state.saving ? '正在保存…' : state.settingsDirty ? '等待保存…' : editRevision ? '已自动保存' : '');
 }
 
+let autoUpdateEdited = false;
 function readForm() {
   const values = {
     recommend_hours: Number($('#recommend-hours').value),
     updates_hours: Number($('#updates-hours').value),
+    ...(autoUpdateEdited ? {auto_update:$('#auto-update').checked} : {}),
     use_codex_model: $('#use-codex-model').checked,
     recommendation_count: $('#recommendation-count').valueAsNumber,
     min_stars: $('#min-stars').valueAsNumber,
     repeat_days: Number($('#repeat-days').value),
     work_days: $('#work-days').value === 'custom' ? $('#custom-days').valueAsNumber : Number($('#work-days').value),
     model_provider: $('#model-provider').value,
-    codex_model: $('#codex-model').value || $('#custom-model').value.trim(),
-    api_model: $('#api-choice').value || $('#api-model').value.trim(),
+    codex_model: primarySelection(false),
+    api_model: primarySelection(true),
     reasoning_effort: $('#reasoning-effort').value,
+    ...planningEdits,
   };
   // A partial number or a custom option awaiting input must not block other settings.
   validationMessage = '';
@@ -1618,6 +2626,9 @@ function readForm() {
   check('recommendation_count', Number.isInteger(values.recommendation_count) && values.recommendation_count >= 1 && values.recommendation_count <= 30,
     '推荐数量需为 1–30 的整数。');
   for (const field of ['recommend_hours','updates_hours']) check(field, intervals.has(values[field]), '请选择支持的巡检周期。');
+  if (values.use_codex_model && $('#separate-planning').checked && !validModel(planningSelection())) {
+    validationMessage ||= '请填写有效的工作分析模型 ID，切勿输入密钥。';
+  }
   return values;
 }
 
@@ -1676,6 +2687,15 @@ async function saveSettings(withKey = false) {
     acceptRecommendationRun(response, true);
     const previousMinimum = state.settings.min_stars;
     state.settings = normalizeSettings(response.settings);
+    if (!autoUpdateEdited) $('#auto-update').checked = state.settings.auto_update === true;
+    if (state.settings.auto_update === $('#auto-update').checked) autoUpdateEdited = false;
+    // Never acknowledge one half of a pair when the other changed during this request.
+    for (const provider of ['codex', 'openai']) {
+      const pair = planningKeys(provider);
+      if (pair.every(field => planningEdits[field] === values[field])) {
+        for (const field of pair) delete planningEdits[field];
+      }
+    }
     if (previousMinimum !== state.settings.min_stars) renderCandidates();
     saveFailed = false;
     state.settingsDirty = revision !== editRevision || Boolean(validationMessage);
@@ -1689,14 +2709,14 @@ async function saveSettings(withKey = false) {
     state.saving = state.savingKey = false;
     renderSettings(!withKey);
     if (saveQueued) void saveSettings();
-    else if (!$('[data-panel="settings"]').hidden && !state.settingsDirty) void loadModels();
+    else if ((!$('#workspace').hidden || !$('[data-panel="settings"]').hidden) && !state.settingsDirty) void loadModels();
     queueRefresh(state.connected ? undefined : nextRetry);
   }
 }
 
-window.addEventListener('pagehide', () => { flushPending(); clearKeyDraft(); clearGithubDraft(); });
+window.addEventListener('pagehide', () => { cancelUpdateRetry(); flushPending(); clearKeyDraft(); clearGithubDraft(); });
 $('#settings-form').onsubmit = event => { event.preventDefault(); return flushPending(); };
-$('#retry-settings').onclick = () => saveSettings();
+$('#retry-workspace').onclick = $('#retry-settings').onclick = () => saveSettings();
 $('#save-api-key').onclick = () => saveSettings(true);
 $('#test-api-connection').onclick = testApiConnection;
 $('#remove-api-key').onclick = () => {
@@ -1708,12 +2728,13 @@ $('#api-key').oninput = $('#api-key').onchange = () => {
   renderKeyField(!$('#key-field').hidden);
   updateControls();
 };
-for (const input of document.querySelectorAll('#settings-form select, #settings-form input:not([type=password])')) {
+for (const input of document.querySelectorAll('#settings-form select, #settings-form input:not([type=password]), #recommend-controls select, #recommend-controls input')) {
   function changed(delay) {
     if (!state.settingsLoaded || state.savingKey) return;
     editRevision++;
     state.settingsDirty = true;
     validationMessage = '';
+    if (input.id === 'auto-update') {updateSetup = ''; autoUpdateEdited = true; renderVersionUpdate();}
     if (input.id === 'model-provider' || input.id === 'use-codex-model') {
       if (catalogBusy) apiRequested = false;
       catalogRequest++;
@@ -1726,9 +2747,18 @@ for (const input of document.querySelectorAll('#settings-form select, #settings-
     if (['model-provider','codex-model','custom-model','api-choice','api-model'].includes(input.id)) {
       fillEfforts();
     }
+    if (input.id === 'model-provider') restorePlanning();
+    if (input.id === 'separate-planning' && input.checked) restorePlanning(true);
+    if (input.id === 'planning-model' && input.value) $('#planning-custom').value = '';
+    if (input.id === 'planning-model' || input.id === 'planning-custom') fillEfforts($('#planning-effort').value, true);
+    if (input.id === 'separate-planning' || input.id.startsWith('planning-')) editPlanning();
     updateModelFields();
     renderSaveStatus();
     updateControls();
+    if (input.id === 'work-days' && input.value === 'custom') {
+      $('#custom-days').focus();
+      $('#custom-days').select();
+    }
     window.clearTimeout(saveTimer);
     saveQueued = false;
     if (delay) saveTimer = window.setTimeout(() => saveSettings(), 400);
@@ -1736,8 +2766,18 @@ for (const input of document.querySelectorAll('#settings-form select, #settings-
   }
   input.onchange = () => changed(false);
   if (input.type === 'number' || input.type === 'text') {
+    if (input.type === 'number' && input.closest('#recommend-controls')) {
+      // Select the existing value on entry. A second click can still position the caret.
+      let entering = false;
+      input.onpointerdown = () => { entering = document.activeElement !== input; };
+      input.onfocus = () => input.select();
+      input.onclick = () => { if (entering) input.select(); entering = false; };
+    }
     input.oninput = () => changed(true);
     input.onblur = flushPending;
+    if (input.closest('#recommend-controls')) input.onkeydown = event => {
+      if (event.key === 'Enter') { event.preventDefault(); input.blur(); flushPending(); }
+    };
   }
 }
 

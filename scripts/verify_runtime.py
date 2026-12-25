@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from hashlib import sha256
 import re
 from contextlib import contextmanager
 import os
@@ -21,9 +22,9 @@ RUNTIME_FILES = (
     'assets/radar.svg', 'docs/SCHEDULING.md', 'skills/tool-radar/SKILL.md',
     'scripts/radar.py', 'scripts/server.py', 'ui/app.html',
     *('radar/' + module + '.py' for module in (
-        '__init__ api_transport cli diagnostics discovery gh_quota github history interests inventory '
+        '__init__ ai_diagnosis workflow_evidence api_transport batches cli diagnostics discovery efficiency gh_quota github history identity installed interests inventory projects '
         'key_store model_config model_recommend pricing rec_history recommend retry scheduler '
-        'server state updates usage'
+        'releases self_update server state update_run updates usage'
     ).split()),
 )
 
@@ -194,6 +195,12 @@ def stage(home, version):
             data = json.dumps(config, ensure_ascii=False, indent=2).encode('utf8')
         content[rel] = data
 
+    receipt = '.codex-tool-radar-files.json'
+    if (target/receipt).resolve() != home.resolve()/target.name/receipt:
+        raise InstallError('安装标记路径已重定向，已停止。')
+    prefix = 'plugins/' + NAME + '/'
+    content[receipt] = json.dumps({rel[len(prefix):]:sha256(data).hexdigest()
+                                    for rel,data in content.items() if rel.startswith(prefix)}).encode()
     # Build and start a complete copy before touching the registered source.
     with tempfile.TemporaryDirectory(dir=home, prefix='.radar-') as temp:
         for rel, data in content.items():
@@ -234,7 +241,7 @@ def verify_installed(home, record, expected=None):
 def check_schedule(home):
     schedule = home/'tool-radar/schedule-info.json'
     if schedule.exists() and read(schedule).get('registered'):
-        raise InstallError('请先在工具雷达设置中关闭两个检查周期，等自动保存完成后再升级或卸载。')
+        raise InstallError('请先在工具雷达设置中关闭推荐周期、更新检查周期和工具雷达自动更新，等自动保存完成后再升级或卸载。')
 
 
 def manage(action, github=False):

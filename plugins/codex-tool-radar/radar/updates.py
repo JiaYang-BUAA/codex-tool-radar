@@ -113,6 +113,54 @@ def _local_tree(root: Path, *, upstream=None) -> dict[str, str]:
     return entries
 
 
+def installation_id(item):
+    """Join only results tied to this installation and repository directory."""
+    src = item.get('source') or {}
+    root = item.get('path')
+    parts = [item.get('id'),item.get('kind'),item.get('version'),root,
+             str(src.get('repo','')).lower(),src.get('subpath'),src.get('strategy'),
+             src.get('ref') if src.get('evidence')=='explicit_source_registration' else None]
+    if root:
+        folder = Path(root)
+        for name in ('', 'SKILL.md','.codex-plugin/plugin.json','plugin.json',
+                     'METADATA','package.json','pyproject.toml'):
+            try:
+                metadata = (folder/name).stat()
+                parts.append((name, metadata.st_size, metadata.st_mtime_ns))
+            except OSError:
+                continue
+    return hashlib.sha256(repr(parts).encode()).hexdigest()[:24]
+
+
+class SharedTrees:
+    """A common branch fetch for sibling installations, with directory-scoped comparisons."""
+    def __init__(self, items):
+        refs = {}
+        for item in items:
+            src = item.get('source') or {}
+            if src.get('repo') and src.get('strategy') != 'release':
+                for ref in (src.get('ref') or 'HEAD', src.get('installed_commit')):
+                    if ref:
+                        key = (src['repo'].lower(),str(ref))
+                        refs.setdefault(key,set()).add(src.get('subpath',''))
+        self.shared = {key for key,paths in refs.items() if len(paths) > 1}
+        self.snapshots = {}
+
+    def read(self, github, repo, ref, subpath):
+        key = (repo.lower(),ref)
+        if key not in self.shared:
+            return _upstream_tree(github,repo,ref,subpath)
+        if key not in self.snapshots:
+            result = github.get(f"/repos/{repo}/git/trees/{quote(ref,safe='')}?recursive=1")
+            self.snapshots[key] = None if result.get('truncated') else result['tree']
+        tree = self.snapshots[key]
+        if tree is None:
+            # Large monorepos: resolve just the needed subtree, never use a partial tree.
+            return _upstream_tree(github,repo,ref,subpath)
+        prefix = subpath+'/' if subpath else ''
+        return _tree_entries(tree,prefix)
+
+
 def _upstream_tree(github, repo: str, ref: str, subpath: str) -> dict[str, str]:
     # Walk to the exact subtree first: unrelated repository folders do not affect
     # signatures, and large monorepositories need not return their entire tree.
@@ -130,9 +178,20 @@ def _upstream_tree(github, repo: str, ref: str, subpath: str) -> dict[str, str]:
     tree = github.get(f"/repos/{repo}/git/trees/{tree_ref}?recursive=1")
     if tree.get("truncated"):
         raise ValueError("Incomplete upstream tree")
+    return _tree_entries(tree["tree"])
+
+
+def _tree_entries(entries_in, prefix=''):
     entries = {}
-    for entry in tree["tree"]:
-        path = entry["path"]
+    found = False
+    for entry in entries_in:
+        path = entry['path']
+        if prefix and not path.startswith(prefix):
+            if prefix.startswith(path+'/') and (entry.get('type')!='tree' or entry.get('mode')=='120000'):
+                raise ValueError('Ambiguous or linked subtree')
+            continue
+        found = True
+        path = path[len(prefix):]
         if _ignored(path):
             continue
         if entry["type"] == "commit" or entry.get("mode") == "120000":
@@ -141,6 +200,8 @@ def _upstream_tree(github, repo: str, ref: str, subpath: str) -> dict[str, str]:
             entries[path] = entry["sha"]
             if len(entries) > MAX_FILES:
                 raise ScanLimitError("Too many upstream files")
+    if not found and prefix:
+        raise SourcePathMissing("Source directory missing")
     if not entries:
         raise ValueError("Empty upstream directory")
     return entries
@@ -152,15 +213,20 @@ def _version(value):
     return tuple(map(int, match.groups())) if match else None
 
 
-def check_updates(items, github, baselines=None) -> dict:
+def check_updates(items, github, baselines=None, *, trees=None) -> dict:
+    items = list(items)
+    trees = trees or SharedTrees(items)
     results = []
     proposals = dict(baselines or {})
     for item in items:
         key = item["id"]
         result = {"id": key, "name": item.get("name", key), "kind": item.get("kind"),
-                  "status": "unknown_source"}
+                  "status": "unknown_source", "installation_id": installation_id(item)}
         results.append(result)
         source = item.get("source") or {}
+        if item.get("managed_by"):
+            result["status"] = "managed_by_plugin"
+            continue
         if (item.get("managed_remote") or item.get("status") == "managed_remote"
                 or item.get("runtime") in {"managed_remote", "remote"}
                 or source.get("strategy") == "managed_remote"
@@ -196,7 +262,7 @@ def check_updates(items, github, baselines=None) -> dict:
                 else:
                     result["status"] = "different_unverified"
                 continue
-            upstream = _upstream_tree(github, repo, str(ref), subpath)
+            upstream = trees.read(github, repo, str(ref), subpath)
             local = _local_tree(Path(item["path"]), upstream=upstream)
             up_sig, local_sig = _signature(upstream), _signature(local)
             old = (baselines or {}).get(key, {})
@@ -209,7 +275,7 @@ def check_updates(items, github, baselines=None) -> dict:
                 # A verified Git checkout records its actual installed snapshot.
                 # Compare both the working files and upstream to that snapshot,
                 # avoiding a blind first-run mismatch for known installations.
-                installed = _upstream_tree(github, repo, installed_commit, subpath)
+                installed = trees.read(github, repo, installed_commit, subpath)
                 installed_sig = _signature(installed)
                 old = {"source": provenance, "upstream": installed_sig, "local": installed_sig}
                 baseline_origin = "installed_git_commit"
@@ -244,6 +310,8 @@ def check_updates(items, github, baselines=None) -> dict:
             # URLs and exception messages may contain credential-bearing endpoints.
             result.update(status="check_failed", error_type=type(exc).__name__,
                           reason="Could not verify source or local content; retry after inspecting connectivity and provenance.")
+            if getattr(exc,'code',None) in ('github_rate_limit','github_auth'):
+                result['error_code'] = exc.code
             if isinstance(exc, ScanLimitError):
                 result["reason"] = "Content check exceeded its file or byte budget; no partial comparison was accepted."
     return {"results": results, "baselines": proposals}

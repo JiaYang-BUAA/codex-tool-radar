@@ -16,7 +16,9 @@ try {
     env: {CODEX_HOME: sandbox} }));
   console.log('connected');
   const listed = await client.listTools();
-  for (const name of ['radar_open','radar_snapshot','radar_run','radar_job','radar_settings','radar_key_public','radar_history','radar_feedback','radar_models','radar_test_connection','radar_github_quota','radar_github_token']) if (!listed.tools.some(tool => tool.name === name)) throw Error('Missing tool ' + name);
+  for (const name of ['radar_open','radar_snapshot','radar_run','radar_pause_updates','radar_job','radar_settings','radar_key_public','radar_history','radar_feedback','radar_models','radar_test_connection','radar_github_quota','radar_github_token']) if (!listed.tools.some(tool => tool.name === name)) throw Error('Missing tool ' + name);
+  if (!listed.tools.find(t=>t.name==='radar_run').inputSchema.properties.action.enum.includes('diagnose'))
+    throw Error('Missing manual diagnosis');
   const entry = listed.tools.find(tool => tool.name === 'radar_open');
   const resource = await client.readResource({ uri: entry._meta.ui.resourceUri });
   const opened = await client.callTool({ name: 'radar_open' });
@@ -25,7 +27,7 @@ try {
   }
   if (!resource.contents[0].text.includes('工具雷达')) throw Error('Missing UI');
   const initial = (await client.callTool({name:'radar_snapshot',arguments:{}})).structuredContent;
-  if (initial.settings.work_days !== 7 || initial.settings.repeat_days !== 0) throw Error('Invalid defaults');
+  if (initial.settings.work_days !== 7 || initial.settings.repeat_days !== -2) throw Error('Invalid defaults');
   if (initial.recommendation_failures?.length !== 0) throw Error('New home contains failures');
   if (initial.api_key_source === 'none') {
     const probe = (await client.callTool({name:'radar_test_connection',arguments:{}})).structuredContent;
@@ -44,10 +46,12 @@ try {
     if (!calls.querySelector('#' + id) || page.querySelectorAll('#' + id).length !== 1)
       throw Error('Call history should exclusively contain ' + id);
   }
-  if (!workspace?.querySelector('#recommend-run') || !workspace.querySelector('#resume-recommend'))
+  if (!workspace?.querySelector('#recommend-run') || !workspace.querySelector('#resume-recommend') || !workspace.querySelector('#next-batch'))
     throw Error('The workspace must retain progress and resume controls');
+  if (!page.querySelector('[data-tab="efficiency"]') || !page.querySelector('[data-panel="efficiency"] #refresh-efficiency')
+      || workspace.querySelector('#diagnosis-list')) throw Error('Missing dedicated efficiency page');
   page.defaultView.close();
-  for (const v of ['0.9.0','0.9.1','0.9.2','0.9.3','0.9.4']) {
+  for (const v of ['0.14.0','0.13.1','0.13.0','0.12.5','0.9.0','0.9.1','0.9.2','0.9.3','0.9.4']) {
     const previous = await client.readResource({uri:'ui://tool-radar/'+v+'/app.html'});
     if (previous.contents[0].text !== resource.contents[0].text) throw Error('Old panel resource mismatch');
   }

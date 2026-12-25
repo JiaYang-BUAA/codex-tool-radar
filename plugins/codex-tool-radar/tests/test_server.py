@@ -33,6 +33,23 @@ class ServerTests(unittest.TestCase):
             time.sleep(.01)
         self.fail('job timeout')
 
+    def test_planning_selection_and_report_visible_in_snapshot(self):
+        spec = next(t for t in self.call('tools/list')['result']['tools'] if t['name']=='radar_settings')
+        for prefix in ('api','codex'):
+            for field in ('model','effort'):
+                self.assertIn(prefix+'_planning_'+field,spec['inputSchema']['properties'])
+        args = dict(recommend_hours=0,updates_hours=0,model_provider='openai',api_model='gpt-6.3-astra',
+                    reasoning_effort='max',api_planning_model='planning-v1',api_planning_effort='low')
+        reply = self.call('tools/call',{'name':'radar_settings','arguments':args})
+        self.assertEqual(reply['result']['structuredContent']['settings']['api_planning_model'],'planning-v1')
+        self.server.report_dir.mkdir(parents=True,exist_ok=True)
+        (self.server.report_dir/'recommend.json').write_text(json.dumps(dict(candidates=[],
+            planning_model='planning-v1',planning_effort='low',search_stats={'plan_reused':True})),encoding='utf-8')
+        snapshot = self.server.snapshot()
+        self.assertEqual(snapshot['settings']['api_planning_effort'],'low')
+        self.assertEqual(snapshot['reports']['recommend']['planning_model'],'planning-v1')
+        self.assertTrue(snapshot['reports']['recommend']['search_stats']['plan_reused'])
+
     def test_initialization_and_ui_metadata(self):
         self.assertEqual('2025-06-18',self.call('initialize',{'protocolVersion':'unknown'})['result']['protocolVersion'])
         opening = self.call('tools/list')['result']['tools'][0]
@@ -71,7 +88,7 @@ class ServerTests(unittest.TestCase):
         (directory/'context.json').write_text('{"recent_threads":[{"title":"private-title"}],"usage_evidence":[]}')
         result = self.call('tools/call', {'name': 'radar_snapshot'})['result']
         data = result['structuredContent']
-        self.assertEqual(settings | MODEL_DEFAULTS | {'min_stars':0,'work_days':7,'repeat_days':0}, data['settings'])
+        self.assertEqual(settings | MODEL_DEFAULTS | {'min_stars':0,'work_days':7,'repeat_days':0,'auto_update':False}, data['settings'])
         self.assertIsNone(data['reports']['recommend'])
         self.assertEqual([{'kind': 'skill'}], data['reports']['inventory']['items'])
         self.assertNotIn('private-', json.dumps(result))
@@ -192,7 +209,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(job['status'],'completed')
         panel = self.server.snapshot()['reports']['recommend']
         self.assertEqual(job['result'],panel)
-        self.assertEqual(panel['candidates'],[card])
+        self.assertEqual(panel['candidates'],[dict(card,times_recommended=1)])
         self.assertEqual(panel['search_stats'],report['search_stats'])
         self.assertEqual(panel['errors'],[{'code':'readme_unavailable'}])
         self.assertEqual(panel['discovery_log'],[record]*1024)
@@ -200,6 +217,30 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn('private-',json.dumps(panel))
         raw = json.loads((self.server.report_dir/'recommend.json').read_text(encoding='utf-8'))
         self.assertEqual(raw['discovery_log'],report['discovery_log'])
+
+    def test_details_reach_job_and_snapshot_and_legacy_trial_never_changes_saved_data(self):
+        detailed = dict(full_name='org/new',reason='手动整理耗时',use_case='从 PDF 提取表格',
+                        quick_start='①用公开样页\n②提取表格\n③核对表头',requirements='Python',
+                        limitations='扫描件识别效果待核实。',existing_tools_comparison='保留人工抽检。')
+        legacy = dict(full_name='org/old',project_description='参数化机械 CAD',use_case='按样件尺寸生成工程图。')
+        report = {'candidates':[dict(detailed,readme_excerpt='private-excerpt'),legacy,
+                                dict(full_name='org/unknown',project_description='数据平台'),
+                                dict(full_name='org/blank',use_case='提取表格',quick_start='')]}
+        self.server.runner = lambda *a, **k: subprocess.CompletedProcess([],0,json.dumps(report),'')
+        job = self.wait_job(self.server.start('recommend')['job_id'])
+        panel = self.call('tools/call',{'name':'radar_snapshot','arguments':{}})['result']['structuredContent']
+        cards = panel['reports']['recommend']['candidates']
+        self.assertEqual(job['result']['candidates'],cards)
+        self.assertEqual(cards[0],dict(detailed,times_recommended=1))
+        self.assertIn('尺寸',cards[1]['quick_start'])
+        self.assertNotIn('quick_start',cards[2])
+        self.assertFalse(cards[3]['quick_start'])
+        self.assertNotIn('private-excerpt',json.dumps(panel))
+        raw = json.loads((self.server.report_dir/'recommend.json').read_text(encoding='utf-8'))
+        self.assertEqual(raw['candidates'],report['candidates'])
+        from radar.server import panel_report
+        preview = panel_report('recommend',dict(report,search_stats={'ranking_fallback':True}))
+        self.assertNotIn('quick_start',preview['candidates'][1])
 
     def test_busy_different_action_cannot_be_mistaken_for_success(self):
         self.server.jobs['test'] = {'status': 'running', 'action': 'updates', 'job_id': 'test'}
@@ -219,15 +260,26 @@ class ServerTests(unittest.TestCase):
         self.assertIn('error',self.call('tools/call',{'name':'radar_run','arguments':{'action':'delete'}}))
 
     def test_persistent_results_and_fixed_command(self):
+        from radar.inventory import scan
+        folder = self.server.home/'skills'/'active'
+        folder.mkdir(parents=True)
+        (folder/'SKILL.md').write_text('test', encoding='utf-8')
+        ident = scan(self.server.home)['items'][0]['id']
         commands = []
         def run(cmd, **kwargs):
             commands.append(cmd)
-            return subprocess.CompletedProcess(cmd,0,'{"results":[],"deferred_ids":["x"]}','')
+            data = {'results':[], 'deferred_ids':[ident, 'removed']}
+            return subprocess.CompletedProcess(cmd,0,json.dumps(data),'')
         self.server.runner = run
         job = self.wait_job(self.server.start('updates')['job_id'])
         self.assertEqual('completed',job['status'])
         self.assertEqual(['--limit','4'],commands[0][-2:])
-        self.assertEqual(['x'],self.server.snapshot()['reports']['updates']['deferred_ids'])
+        for _ in range(200):
+            if not self.server.installed.read()[0]['refreshing']:
+                break
+            time.sleep(.01)
+        self.assertEqual([ident],self.server.snapshot()['reports']['updates']['deferred_ids'])
+        self.assertEqual([ident,'removed'],job['result']['deferred_ids'])
 
     def test_failures_do_not_leak_secrets_or_replace_report(self):
         self.wait_job(self.server.start('inventory')['job_id'])
@@ -239,8 +291,9 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([],self.server.snapshot()['reports']['inventory']['items'])
 
     def test_recommend_and_settings_exposed(self):
-        self.assertIn('recommend',self.call('tools/list')['result']['tools'][3]['inputSchema']['properties']['action']['enum'])
-        self.assertEqual({'recommend_hours':0,'updates_hours':0,'use_codex_model':True,'recommendation_count':8,'min_stars':0,'work_days':7,'repeat_days':0,**MODEL_DEFAULTS}, self.server.snapshot()['settings'])
+        spec = next(t for t in self.call('tools/list')['result']['tools'] if t['name']=='radar_run')
+        self.assertIn('recommend',spec['inputSchema']['properties']['action']['enum'])
+        self.assertEqual({'recommend_hours':0,'updates_hours':0,'auto_update':False,'use_codex_model':True,'recommendation_count':8,'min_stars':0,'work_days':7,'repeat_days':-2,**MODEL_DEFAULTS}, self.server.snapshot()['settings'])
         self.assertIn('error',self.call('tools/call',{'name':'radar_settings','arguments':{'recommend_hours':True,'updates_hours':24}}))
         self.assertIn('error',self.call('tools/call',{'name':'radar_settings','arguments':{'recommend_hours':0,'updates_hours':0,'use_codex_model':None}}))
         for count in (None, True, 0, 31, 1.5, '8'):

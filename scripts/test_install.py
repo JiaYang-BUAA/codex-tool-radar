@@ -35,7 +35,10 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(all(c.args[1] == 'list' for c in self.cli.call_args_list))
 
     def test_no_silent_downgrade_or_source_change(self):
-        current = {'enabled':True, 'name':installer.NAME, 'version':'1.0.0',
+        # The installed fixture must remain newer when the real package is bumped.
+        major, minor, patch_number = installer.numeric_version(installer.check_source(installer.ROOT))
+        newer = f'{major}.{minor}.{patch_number + 1}'
+        current = {'enabled':True, 'name':installer.NAME, 'version':newer,
                    'marketplaceSource':{'sourceType':'local','source':str(self.home/'tool-radar-source')}}
         for root, error in ((self.home/'tool-radar-source','降级'), (self.home/'user project','本地来源')):
             current['marketplaceSource']['source'] = str(root)

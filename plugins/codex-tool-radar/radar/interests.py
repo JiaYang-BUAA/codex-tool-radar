@@ -118,6 +118,13 @@ def analyze_interests(home, state_dir, context, installed, records):
         if age >= 0:
             for key in _match(thread['title']):
                 active_weeks[key].add(age // 7)
+    from .efficiency import evidence as usage_patterns
+    installed = list(installed)
+    frequent = Counter()
+    for row in usage_patterns(context, installed, state, by_tool=True):
+        key = row['key']
+        if modes.get(key) != 'off' and row['frequent']:
+            frequent[key] = max(frequent[key], row['frequent'])
     available = set()
     for item in installed:
         if (item.get('enabled') is False or item.get('installation_status') == 'cached_not_confirmed_active'
@@ -131,6 +138,20 @@ def analyze_interests(home, state_dir, context, installed, records):
             continue
         for key in _tool_topics(evidence.get('name', '')):
             usage[key] += count
+    # One chat may poll a tool repeatedly. Count its topic once for standing
+    # preference, without changing the actual call totals shown in usage stats.
+    sessions = defaultdict(set)
+    topic_cache = {}
+    for hit in getattr(context, 'activity', ()):
+        name = hit.name + ('__' + hit.operation if hit.operation else '')
+        if name not in topic_cache:
+            topic_cache[name] = _tool_topics(name)
+        for key in topic_cache[name]:
+            sessions[key].add(hit.session)
+    for key in sessions:
+        usage[key] = min(usage[key],len(sessions[key]))
+    for key, value in frequent.items():
+        usage[key] = max(usage[key],value)
     for repo, item in records.items():
         feedback = item.get('feedback')
         if feedback in ('accepted', 'rejected'):
@@ -151,6 +172,9 @@ def analyze_interests(home, state_dir, context, installed, records):
         # frequently called tool or a single rejected repo cannot dominate discovery.
         score = min(weeks, 12) + min(weights[key], 6) + min(usage[key], 3)
         score += max(-4, min(4, 2 * (accepted[key] - rejected[key])))
+        if frequent[key]:
+            stats[key]['frequent_sessions'] = frequent[key]
+            score += min(3, frequent[key] - 1)
         topics.append(dict(id=key, label=topic.label, mode=mode, score=score, **stats[key]))
     if home.is_dir() and (stats or (state / 'interest-stats.json').is_file()):
         try:
@@ -164,8 +188,12 @@ def analyze_interests(home, state_dir, context, installed, records):
     by_recency = sorted(topics, key=lambda t: (t['weight'], t['uses']), reverse=True)
     recent_queries = [(TOPICS[t['id']].query, '近期工作涉及' + t['label'])
                       for t in by_recency if t['count'] or t['uses']]
-    tool_queries = [(TOPICS[t['id']].enhancement, '增强或替代现有工具，改进' + t['label'] + '流程')
-                    for t in topics if t['id'] in available or t['uses']]
+    # Only two tool queries can enter discovery. Prefer complements to tools
+    # used across sessions, keeping explicit user priorities ahead of inference.
+    tools = sorted(topics, key=lambda t: (t['mode']=='pin', frequent[t['id']]>0, t['score']), reverse=True)
+    tool_queries = [(TOPICS[t['id']].enhancement,
+                     ('为跨会话常用工具补足' if frequent[t['id']] else '增强或替代现有工具，改进') + t['label'] + '流程')
+                    for t in tools if t['id'] in available or t['uses']]
 
     # The enhancement lane already targets frequently used tools. Favor stable
     # directions that are underrepresented in the recent usage sample here.

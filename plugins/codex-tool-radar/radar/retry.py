@@ -24,10 +24,13 @@ def valid_id(value):
     return isinstance(value, str) and re.fullmatch('[a-f0-9]{32}', value) is not None
 
 
-def _fingerprint(state, settings):
+def _fingerprint(state, settings, *, planning=False):
     # Do not hash changing work titles. Re-read them on retry. A new "shown"
     # record (the partial result) is not a user change to the recommendation policy.
-    prefs = {k:v for k,v in settings.items() if k not in ('updates_hours','recommend_hours')}
+    prefs = {k:v for k,v in settings.items() if k not in ('updates_hours','recommend_hours','auto_update')}
+    if planning:
+        # The plan cache also binds the full redacted prompt, schema and actual analysis model.
+        prefs = {k:prefs.get(k) for k in ('model_provider','work_days','use_codex_model')}
     if prefs['model_provider'] == 'openai':
         status = key_status(state.parent)
         prefs['credential'] = status['catalog_revision'] or api_key()
@@ -85,8 +88,13 @@ def status(state, run, settings):
     code = run.get('error_code')
     if view['status'] == 'running':
         view['stage'] = progress(state, ident)
+        if view['stage'] in ('ranking','extra_ranking'):
+            preview = read_preview(state, ident, view['stage'])
+            if preview:
+                view['preview'] = preview
         start = view.get('started_at')
         if not start or not -60 <= (datetime.now(timezone.utc)-datetime.fromisoformat(start)).total_seconds() <= STALE_AFTER:
+            view.pop('preview',None)
             view.update(status='failed', error='上次推荐长时间没有完成记录，进程可能已中断。')
     elif run.get('stage') in STAGES:
         view['stage'] = run['stage']
@@ -127,6 +135,50 @@ def clear(state):
         pass
 
 
+# Recover a short-lived search plan only for byte-identical analysis input.
+# A successful search or ranking is never reused by this cache.
+PLAN_CACHE = 'work-plan.json'
+
+
+def plan_key(attempt, prompt, schema, instructions, model, effort):
+    if not attempt or not attempt.fingerprint:
+        return None
+    parts = [getattr(attempt, 'plan_identity', attempt.fingerprint), model, effort, instructions, schema, prompt]
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def cached_plan(state, key):
+    if not key:
+        return None
+    try:
+        record = read_json(state/PLAN_CACHE, {}, max_bytes=100_000)
+        if not record.get('data'):
+            return None
+        blob = base64.b64decode(record['data'], validate=True)
+        if not blob:
+            return None
+        contents = json.loads(_dpapi(ctypes.create_string_buffer(blob), len(blob), protect=False))
+        if (isinstance(contents, dict) and contents.get('key') == key and
+                0 <= time.time() - contents['at'] < TTL and isinstance(contents.get('needs'), list)):
+            return contents['needs']
+    except (OSError, KeyError, ValueError, TypeError, RecursionError, OverflowError):
+        pass
+    return None
+
+
+def store_plan(state, key, needs):
+    if not key or not needs:
+        return
+    try:
+        raw = json.dumps(dict(key=key, at=time.time(), needs=needs), ensure_ascii=False).encode()
+        if len(raw) > 48_000:
+            return
+        data = _dpapi(ctypes.create_string_buffer(raw), len(raw), protect=True)
+        atomic_json(state/PLAN_CACHE, {'data':base64.b64encode(data).decode('ascii')}, backup=False)
+    except (OSError, ValueError, TypeError):
+        pass  # An optional cache must never invalidate a paid result.
+
+
 class Attempt:
     def __init__(self, state, settings, ident, resume_id=None):
         if not valid_id(ident):
@@ -137,10 +189,13 @@ class Attempt:
             raise ModelError('resume_invalid')
         self.at = self.previous['at'] if self.previous else time.time()
         self.round_id = self.previous['round_id'] if self.previous else ident
-        self.fingerprint = None
+        self.fingerprint = self.plan_identity = None
+        self.batch = None
+        self.next_batch = bool(self.previous and self.previous.get('next_batch'))
         if settings.get('use_codex_model'):
             try:
                 self.fingerprint = self.previous['fingerprint'] if self.previous else _fingerprint(state, settings)
+                self.plan_identity = _fingerprint(state,settings,planning=True)
             except (ValueError, OSError):
                 pass
         if not self.previous:
@@ -159,7 +214,7 @@ class Attempt:
         try:
             # Never cache the local work summary, API key, raw responses or prompts.
             raw = json.dumps(dict(id=self.ident, at=self.at, round_id=self.round_id,
-                fingerprint=self.fingerprint, stage=stage, plan=plan, **fields), ensure_ascii=False).encode()
+                fingerprint=self.fingerprint, stage=stage, plan=plan, next_batch=self.next_batch, **fields), ensure_ascii=False).encode()
             if len(raw) > 1_400_000:
                 raise ValueError('Checkpoint too large')
             sealed = _dpapi(ctypes.create_string_buffer(raw), len(raw), protect=True)
@@ -168,3 +223,71 @@ class Attempt:
         except (OSError, TypeError, ValueError):
             # Do not silently fall back to plaintext or an older, costlier stage.
             clear(self.state)
+
+
+def _protected_write(path, payload):
+    try:
+        raw = json.dumps(payload,ensure_ascii=False).encode()
+        if len(raw) > 300_000:
+            return
+        blob = _dpapi(ctypes.create_string_buffer(raw), len(raw), protect=True)
+        atomic_json(path, {'data':base64.b64encode(blob).decode('ascii')}, backup=False)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _protected_read(path):
+    try:
+        raw = read_json(path,{},max_bytes=450_000).get('data')
+        if raw:
+            blob = base64.b64decode(raw,validate=True)
+            entry = json.loads(_dpapi(ctypes.create_string_buffer(blob),len(blob),protect=False))
+            if isinstance(entry,dict) and 0 <= time.time() - entry['at'] < TTL:
+                return entry
+    except (OSError,ValueError,KeyError,TypeError,RecursionError,OverflowError):
+        pass
+    return {}
+
+
+def publish_preview(attempt, stage, pending):
+    # Do not expose task text, titles, model output, raw READMEs or arbitrary URLs.
+    from .identity import repository_key
+    rows = []
+    for candidate in list(pending.values())[:8]:
+        name = candidate.get('full_name')
+        if not repository_key(name):
+            continue
+        desc = str(candidate.get('description') or candidate.get('skill_description') or '')[:220]
+        if re.search(r'(?i)sk-|gh[pousr]_|github_pat_|[a-z]:[\\/]',desc):
+            desc = ''
+        rows.append(dict(full_name=name, project_name=str(candidate.get('project_name') or name)[:100],
+                         project_description=desc,stargazers_count=candidate.get('stargazers_count'),
+                         project_url='https://github.com/'+name))
+    _protected_write(attempt.state/'candidate-preview.json',dict(id=attempt.ident,stage=stage,
+                     at=time.time(),candidates=rows,total=len(pending)))
+
+
+def read_preview(state, ident, stage):
+    view = _protected_read(state/'candidate-preview.json')
+    if valid_id(ident) and view.get('id') == ident and view.get('stage') == stage and view.get('candidates'):
+        return dict(candidates=view['candidates'],total=view['total'])
+
+
+def rank_key(attempt, prompt, schema, instructions):
+    if not attempt or not attempt.fingerprint or attempt.previous:
+        return None
+    # Whole-set equality is intentional. A single changed candidate may alter the ranking of all others.
+    return hashlib.sha256(json.dumps([attempt.fingerprint, prompt, schema, instructions],
+                                    ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+
+
+def cached_ranking(state, key):
+    if key:
+        entry = _protected_read(state/'last-ranking.json')
+        if entry.get('key') == key and isinstance(entry.get('choice'),dict):
+            return entry['choice']
+
+
+def save_ranking(state, key, decision):
+    if key:
+        _protected_write(state/'last-ranking.json',dict(key=key,at=time.time(),choice=decision))

@@ -80,21 +80,46 @@ class GitHub:
             key = valid_repo(name).lower()
         except ValueError:
             return
-        if isinstance(revision, str):
-            self._public[key] = revision
-        else:
-            self._public.setdefault(key,'')
+        with self._quota.lock:
+            if isinstance(revision, str):
+                self._public[key] = revision
+            else:
+                self._public.setdefault(key,'')
 
-    def _file_key(self, path):
-        if not self._state:
-            return None
-        match = re.fullmatch(r'/repos/([^/]+/[^/]+)/(?:readme|contents/'
-                             r'(?:SKILL\.md|(?i:readme(?:\.md|\.rst|\.zh-cn\.md)?))\?ref=[^&#?\s]+)',path)
-        if not match:
-            return None
-        rev = self._public.get(match[1].lower())
-        if rev is not None:
-            return hashlib.sha256((path+'\n'+rev).encode('utf8')).hexdigest()
+    def _cache_keys(self, path):
+        # Only the owner and repository are case insensitive. Preserve file names,
+        # refs and search terms exactly, including the casing of SKILL.md folders.
+        repo = re.match(r'/repos/([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)(?=/|$)', path)
+        if not repo:
+            return path, None
+        name = repo[1].lower()
+        suffix = path[repo.end():]
+        rev = self._public.get(name)
+        canonical = '/repos/' + name + suffix
+        memory = (canonical, rev)
+        if not self._state or rev is None:
+            return memory, None
+        # Only public documentation goes to disk. Collections can contain many
+        # nested skills; require a known push revision for these additional paths.
+        if suffix != '/readme':
+            match = re.fullmatch(r'/contents/([a-zA-Z0-9_./-]+)\?ref=[^&#?\s]+', suffix)
+            if not match:
+                return memory, None
+            file = match[1]
+            if '/' in file:
+                if not rev or not file.endswith('/SKILL.md') or any(
+                        part in ('', '.', '..') for part in file.split('/')):
+                    return memory, None
+            elif file != 'SKILL.md' and not re.fullmatch(r'readme(?:\.md|\.rst|\.zh-cn\.md)?', file, re.I):
+                return memory, None
+        key = hashlib.sha256((canonical+'\n'+rev).encode('utf8')).hexdigest()
+        if canonical != path and key not in self._files:
+            # Re-key v0.10 entries without extending their original 6 h lifetime.
+            legacy = hashlib.sha256((path+'\n'+rev).encode('utf8')).hexdigest()
+            if legacy in self._files:
+                self._files[key] = self._files.pop(legacy)
+                self._dirty = True
+        return memory, key
 
     def quota_status(self):
         return self._quota.snapshot()
@@ -208,10 +233,10 @@ class GitHub:
             raise GitHubError('GitHub authentication failed','github_auth')
         probe = path == '/rate_limit'
         bucket = None if probe else 'search' if path.startswith('/search/') else 'core'
-        key = self._file_key(path)
         with self._quota.lock:
-            if not probe and path in self.cache:
-                return self.cache[path]
+            memory, key = self._cache_keys(path)
+            if not probe and memory in self.cache:
+                return self.cache[memory]
             if key and key in self._files:
                 self._quota.cache_hits += 1
                 return {'encoding':'base64','content':self._files[key]['content']}
@@ -241,7 +266,7 @@ class GitHub:
             time.sleep(.25)
         with self._quota.lock:
             if not probe:
-                self.cache[path] = result
+                self.cache[memory] = result
                 if key and isinstance(result,dict) and result.get('encoding') == 'base64' and self._content(result):
                     self._files[key] = dict(at=int(time.time()),content=''.join(result['content'].split()))
                     self._dirty = True

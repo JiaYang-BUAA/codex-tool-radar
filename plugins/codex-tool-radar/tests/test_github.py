@@ -1,5 +1,6 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import io
 import json
 import os
@@ -245,6 +246,74 @@ class GitHubTransportTests(unittest.TestCase):
             delay.assert_called_once_with(4)
             self.assertTrue(all(call.args[0].has_header('Authorization') for call in self.fetch.call_args_list))
             self.assertEqual(g.quota_status()['status'],'ok')
+
+    def test_public_collection_reuses_files_not_search_or_quota(self):
+        revision = 'v1'
+        def check(name):
+            g = self.client()
+            self.assertEqual(g.preflight()['core']['remaining'],60)
+            list(recommendation_repos(g,'document tools',2,0,best_match=True))
+            tree = g.get(f'/repos/{name}/git/trees/main?recursive=1')
+            files = [g.raw(name,'main',row['path']) for row in tree['tree']]
+            g.save_quota()
+            return files, g.quota_status()
+        def read(req, **kwargs):
+            if req.full_url.endswith('/rate_limit'):
+                return reply(limits())
+            if '/search/' in req.full_url:
+                return reply({'items':[{'full_name':'Owner/Tools','private':False,'pushed_at':revision}]})
+            if '/git/trees/' in req.full_url:
+                return reply({'tree':[{'path':f'skills/tools-{i}/SKILL.md'} for i in range(12)]})
+            body = (revision + req.full_url.split('/contents/')[1]).encode()
+            return reply({'encoding':'base64','content':base64.b64encode(body).decode()})
+        self.fetch.side_effect = read
+        fresh, cold = check('Owner/Tools')
+        self.assertEqual((15,47),(self.fetch.call_count,cold['core']['remaining']))
+        self.assertEqual(len(set(fresh)),12)
+        again, warm = check('owner/tools')
+        self.assertEqual(again,fresh)
+        self.assertEqual((18,59,12),(self.fetch.call_count,warm['core']['remaining'],warm['cache_hits']))
+        self.assertEqual(warm['search']['remaining'],9)
+        revision = 'v2'
+        changed, newer = check('Owner/Tools')
+        self.assertNotEqual(changed, fresh)
+        self.assertEqual((33,0),(self.fetch.call_count,newer['cache_hits']))
+
+    def test_revision_and_case_sensitive_file_and_ref_are_distinct(self):
+        def doc(text):
+            return reply({'encoding':'base64','content':base64.b64encode(text).decode()})
+        self.fetch.side_effect = [doc(b'first'),doc(b'other file'),doc(b'other ref'),doc(b'changed')]
+        g = self.client()
+        g.mark_public('Org/Project','a')
+        self.assertEqual(g.raw('Org/Project','Main','AI/SKILL.md'),b'first')
+        self.assertEqual(g.raw('org/PROJECT','Main','AI/SKILL.md'),b'first')
+        self.assertEqual(g.raw('Org/Project','Main','ai/SKILL.md'),b'other file')
+        self.assertEqual(g.raw('Org/Project','main','AI/SKILL.md'),b'other ref')
+        g.mark_public('org/project','b')
+        self.assertEqual(g.raw('Org/Project','Main','AI/SKILL.md'),b'changed')
+        self.assertEqual(self.fetch.call_count,4)
+
+    def test_legacy_mixed_case_entry_and_public_allowlist(self):
+        path = '/repos/Org/Public/readme'
+        key = hashlib.sha256((path+'\nv1').encode()).hexdigest()
+        self.state.mkdir()
+        store = self.state/'github-public-cache.json'
+        record = {key:dict(at=int(time.time())-3600,content='aGk=')}
+        store.write_text(json.dumps(record))
+        g = self.client()
+        g.mark_public('Org/Public','v1')
+        g.mark_public('Org/Unversioned')
+        self.assertEqual(g.get(path)['content'],'aGk=')
+        self.assertEqual(g.get(path.lower())['content'],'aGk=')
+        self.fetch.assert_not_called()
+        self.fetch.side_effect = lambda *a,**kw:reply({'encoding':'base64','content':'eA=='})
+        for repo, file in [('Private','sub/SKILL.md'),('Unversioned','sub/SKILL.md'),
+                           ('Public','sub/notes.md'),('Public','sub/README.md'),
+                           ('Public','../SKILL.md'),('Public','sub/../SKILL.md')]:
+            self.assertEqual(g.raw('Org/'+repo,'main',file),b'x')
+        g.save_quota()
+        canonical = hashlib.sha256((path.lower()+'\nv1').encode()).hexdigest()
+        self.assertEqual(json.loads(store.read_text()),{canonical:record[key]})
 
     def test_quota_windows_never_restore_out_of_order_reservations(self):
         g = self.client()

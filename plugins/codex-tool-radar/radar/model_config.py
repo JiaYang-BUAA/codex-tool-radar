@@ -15,6 +15,10 @@ EXTENDED = (*STANDARD, 'max')
 FIXED = ('none', 'minimal', *EXTENDED)
 EFFORTS = ('default', *FIXED)
 PROVIDERS = ('codex', 'openai')
+PLANNING_FIELDS = {
+    'codex': ('codex_planning_model', 'codex_planning_effort'),
+    'openai': ('api_planning_model', 'api_planning_effort'),
+}
 
 # /v1/models lists IDs, not Responses API reasoning capabilities. Keep this
 # table independent of Codex CLI's cache. "default" omits the parameter.
@@ -73,6 +77,40 @@ def model_options(values, home, *, strict=True, catalog=None):
         options['reasoning_effort'] = next((v for v in reversed(levels)
                                              if EFFORTS.index(v) <= EFFORTS.index(target)), levels[0])
     return options
+
+
+def planning_overrides(values, home, *, strict=True, catalog=None):
+    """Only persist explicit pairs. Empty pairs clear the override for that provider."""
+    result = {}
+    for provider, (model_key, effort_key) in PLANNING_FIELDS.items():
+        if model_key not in values and effort_key not in values:
+            continue
+        model, effort = values.get(model_key), values.get(effort_key)
+        if model == '' and effort == '':
+            continue
+        if not valid_id(model) or effort not in EFFORTS:
+            if strict:
+                raise ValueError('Invalid planning model or effort')
+            continue
+        key = 'api_model' if provider == 'openai' else 'codex_model'
+        checked = model_options({'model_provider':provider, key:model, 'reasoning_effort':effort},
+                                home, strict=strict, catalog=catalog)
+        result.update({model_key:model, effort_key:checked['reasoning_effort']})
+    return result
+
+
+def planning_options(settings, home):
+    """Use the active provider only. Legacy settings follow its primary selection."""
+    settings = settings or {}
+    provider = settings.get('model_provider', MODEL_DEFAULTS['model_provider'])
+    if provider not in PROVIDERS:
+        raise ValueError('Invalid model provider')
+    model_key, effort_key = PLANNING_FIELDS[provider]
+    pair = planning_overrides({k:settings[k] for k in (model_key, effort_key) if k in settings}, home)
+    if pair:
+        return pair[model_key], pair[effort_key]
+    primary = model_options(settings, home)
+    return primary['api_model' if provider == 'openai' else 'codex_model'], primary['reasoning_effort']
 
 
 def codex_catalog(home):
@@ -177,7 +215,13 @@ MESSAGES = {
     'github_readme': '找到了候选仓库，但没有取得可核实的说明。请稍后重试。',
     'invalid_plan': '模型未返回安全有效的检索词，本次未查询 GitHub。请重新生成。',
     'invalid_selection': '模型筛选结果格式有误或引用了未核实项目，已停止采用该结果。',
+    'batch_expired': '没有可用的候选池，或分析设置已变化。请先生成推荐。',
+    'batch_filtered': '剩余候选已不符合当前条件，请重新生成推荐。',
     'resume_invalid': '上次进度已失效或设置已变化，请重新生成推荐。',
+    'diagnosis_timeout': '本次诊断等待超过 10 分钟，已停止等待。请先查看调用记录。',
+    'diagnosis_failed': '效率诊断未能完成，请检查本地记录和服务状态。',
+    'invalid_diagnosis': '模型返回的建议缺少有效的操作依据，未采用本次结果。请检查调用记录。',
+    'diagnosis_history': '无法完整读取诊断所需的本地记录，请稍后重试。本次未调用模型。',
     'run_timeout': f'本次推荐超过 {RUN_TIMEOUT // 60} 分钟，已停止等待。',
     'codex_timeout': 'Codex 分析超时，请稍后重试或降低推理强度。',
     'missing_key': '请在设置中选择 OpenAI API，填写 API Key 并保存。',

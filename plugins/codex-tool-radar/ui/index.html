@@ -1,20 +1,87 @@
 <!doctype html>
 <html lang="zh-CN" data-type="software"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="page-type" content="software"><meta name="site-kind" content="software"><meta name="description" content="根据近期工作发现 GitHub 工具，追踪常用 Skill 与更新。"><title>工具雷达</title><style>/*STYLE*/</style></head>
 <body><a class="skip" href="#workspace">跳到工作台</a><main class="shell">
-<header class="masthead"><div class="brand"><span class="brand-mark" aria-hidden="true"><!--RADAR_ICON--></span><div><div class="brand-title"><h1>工具雷达</h1><small id="brand-version"></small></div><span class="connection" id="connection"><i></i><span id="connection-label">正在连接</span></span></div></div><div class="header-actions"><nav class="navigation" aria-label="页面"><button class="nav-button active" data-tab="workspace" aria-pressed="true">工作台</button><button class="nav-button" data-tab="history" aria-pressed="false">推荐历史</button><button class="nav-button" data-tab="calls" aria-pressed="false">调用记录</button><button class="nav-button" data-tab="settings" aria-pressed="false">设置</button></nav><button id="refresh" type="button" class="icon-button page-refresh" title="重新读取并显示最新结果"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M5 8a8 8 0 0 1 13-3l2 3M4 16l2 3a8 8 0 0 0 13-3"/></svg><span>刷新页面</span></button></div></header>
+<header class="masthead"><div class="brand"><span class="brand-mark" aria-hidden="true"><!--RADAR_ICON--></span><div><div class="brand-title"><h1>工具雷达</h1><small id="brand-version"></small></div><span class="connection" id="connection"><i></i><span id="connection-label">正在连接</span></span></div></div><div class="header-actions"><nav class="navigation" aria-label="页面"><button class="nav-button active" data-tab="workspace" aria-pressed="true">工作台</button><button class="nav-button" data-tab="history" aria-pressed="false">推荐历史</button><button class="nav-button" data-tab="installed" aria-pressed="false">已安装</button><button class="nav-button" data-tab="efficiency" aria-pressed="false">效率诊断</button><button class="nav-button" data-tab="calls" aria-pressed="false">调用记录</button><button class="nav-button" data-tab="settings" aria-pressed="false">设置</button></nav><button id="refresh" type="button" class="icon-button page-refresh" title="重新读取并显示最新结果"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M5 8a8 8 0 0 1 13-3l2 3M4 16l2 3a8 8 0 0 0 13-3"/></svg><span>刷新页面</span></button></div></header>
 
 <div id="connection-error" class="notice error" role="alert" hidden></div>
 <div id="data-warnings" class="notice" role="status" hidden></div>
 <div id="notice" class="notice" role="status" hidden></div>
 <section data-panel="workspace" id="workspace" aria-label="工具工作台">
-<div id="unsaved-settings" class="notice error" role="alert" hidden></div>
+<div id="workspace-warning" class="notice error" hidden><span id="unsaved-settings" role="alert" hidden></span><button type="button" id="retry-workspace" class="text-button" hidden>重试保存</button></div>
 <div class="workspace-grid">
-<section class="recommend-column" aria-labelledby="recommend-heading"><header class="recommend-head">
-<div class="recommend-lead"><h2 id="recommend-heading">为近 7 天工作推荐</h2><button id="recommend" class="primary" data-run="recommend">生成推荐</button></div>
-<div class="recommend-total"><strong id="project-total">—</strong> 个 GitHub 项目</div>
-<p id="retained-result" hidden></p>
-<p id="next-recommend-mode" class="last-recommend-mode" hidden></p>
-<p id="last-recommend-mode" class="last-recommend-mode" hidden></p>
+<section class="recommend-column" aria-labelledby="recommend-heading"><header class="recommend-head" id="recommend-controls">
+  <div class="recommend-lead">
+    <div class="recommend-title">
+      <h2 id="recommend-heading" aria-label="为近 7 天工作推荐">为近
+        <span class="days-picker">
+          <span id="custom-range" hidden><input type="number" id="custom-days" min="1" max="365" step="1" value="7" required inputmode="numeric" aria-label="自定义天数（1–365）" disabled></span>
+          <select id="work-days" name="work_days" aria-label="工作分析天数" title="工作分析天数，可自定义 1–365 天">
+            <option value="1">1</option><option value="3">3</option><option value="7" selected>7</option>
+            <option value="14">14</option><option value="30">30</option><option value="custom">自定义</option>
+          </select>
+        </span>
+        天工作推荐</h2>
+      <label class="limit-phrase"><input type="number" id="recommendation-count" name="recommendation_count" min="1" max="30" step="1" value="8" required inputmode="numeric" aria-label="推荐数量上限（1–30）" title="每次最多推荐 1–30 个项目，手动和定时生成均适用。合适项目较少时会少于设置值。"> 个 GitHub 项目</label>
+    </div>
+    <div class="recommend-buttons">
+      <span id="batch-tip">
+        <button type="button" id="next-batch" disabled>换一批</button>
+      </span>
+      <span id="generate-tip"><button id="recommend" class="primary" data-run="recommend">生成推荐</button></span>
+    </div>
+  </div>
+  <div class="recommend-filters">
+    <div id="workspace-models">
+    <div id="codex-field">
+      <label for="codex-model">模型</label>
+      <div class="model-picker"><select id="codex-model" name="codex_model"></select>
+        <button type="button" class="model-refresh" data-model-refresh title="刷新模型列表" aria-label="刷新模型列表"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3v6h-6M3 21v-6h6M3 9a9 9 0 0 1 15-3l3 3M21 15a9 9 0 0 1-15 3l-3-3"/></svg></button></div>
+      <input type="text" id="custom-model" placeholder="输入模型 ID" aria-label="自定义 Codex 模型 ID" autocomplete="off" spellcheck="false" hidden>
+    </div>
+    <div id="api-field" hidden>
+      <label for="api-choice">模型</label>
+      <div class="model-picker"><select id="api-choice" name="api_model"></select>
+        <button type="button" class="model-refresh" data-model-refresh title="刷新模型列表" aria-label="刷新模型列表"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3v6h-6M3 21v-6h6M3 9a9 9 0 0 1 15-3l3 3M21 15a9 9 0 0 1-15 3l-3-3"/></svg></button></div>
+      <input type="text" id="api-model" placeholder="输入模型 ID" aria-label="自定义 API 模型 ID" autocomplete="off" spellcheck="false" hidden>
+    </div>
+    <div class="strength-field">
+      <label for="reasoning-effort">思考强度</label>
+      <select id="reasoning-effort" name="reasoning_effort"></select>
+    </div>
+    </div>
+    <label class="star-filter" for="min-stars">最低 Star
+      <input type="number" id="min-stars" name="min_stars" min="0" max="9007199254740991" step="1" value="0" required inputmode="numeric" aria-label="最低 Star 数，0 表示不限" title="只显示达到此 Star 数的项目，填 0 表示不限">
+    </label>
+  </div>
+  <div class="run-meta">
+    <span id="next-recommend-mode" hidden></span>
+    <details id="analysis-model">
+      <summary id="analysis-summary">分析模型跟随主模型</summary>
+  <div class="planning-setting">
+    <label class="toggle-control" for="separate-planning">
+      <input type="checkbox" id="separate-planning" role="switch" aria-controls="planning-options" aria-describedby="planning-help">
+      <span class="toggle-track" aria-hidden="true"></span>单独设置工作分析模型
+    </label>
+    <p id="planning-help">单独选择分析近期工作的模型。筛选 GitHub 项目仍使用上方的主模型。</p>
+    <div id="planning-options" class="model-grid planning-grid" hidden>
+      <div>
+        <label for="planning-model">工作分析模型</label>
+        <select id="planning-model"></select>
+        <input type="text" id="planning-custom" placeholder="输入模型 ID" aria-label="自定义工作分析模型 ID" autocomplete="off" spellcheck="false" hidden>
+      </div>
+      <div>
+        <label for="planning-effort">分析推理强度</label>
+        <select id="planning-effort"></select>
+      </div>
+    </div>
+  </div>
+
+    </details>
+    <span id="workspace-status" role="status" hidden></span>
+  </div>
+  <p id="model-status" role="status" hidden></p>
+  <p id="retained-result" hidden></p>
+  <p id="last-recommend-mode" class="last-recommend-mode" hidden></p>
 </header>
 <div id="recommend-run" hidden>
   <div role="status" aria-atomic="true">
@@ -23,10 +90,15 @@
   </div>
   <button type="button" id="resume-recommend" class="primary" hidden disabled></button>
 </div>
+<details id="ranking-preview" class="workspace-fold" hidden>
+  <summary id="preview-label">待筛选候选</summary>
+  <div id="preview-list"></div>
+</details>
 <p id="recommend-fallback" role="status" hidden></p>
 <div id="install-tools" hidden>
   <div class="install-actions">
     <label><input id="select-all" type="checkbox">全选</label>
+    <span class="recommend-total">当前显示 <strong id="project-total">—</strong> 个项目</span>
     <span id="selection-count" aria-live="polite"></span>
     <button type="button" id="copy-install" class="primary" disabled>复制安装提示词</button>
   </div>
@@ -44,17 +116,22 @@
 </details>
 
 </section>
-<aside class="activity-column" aria-label="使用情况与更新"><section class="usage-section"><div class="column-header compact"><div><h2>常用 Skills</h2><p id="coverage-period">最近 14 天 · 部分调用证据</p></div><button class="text-button" data-run="context">刷新统计</button></div><div id="usage" class="usage-list"></div></section>
-<section class="updates-section"><div class="column-header compact"><div><h2>工具更新</h2></div><button class="secondary small-button" data-run="updates">检查更新</button></div><div id="update-summary" class="status-strip"></div><label class="filter-label" for="update-filter">显示<select id="update-filter"><option value="attention">需要关注</option><option value="all">全部结果</option><option value="updates">上游有变化</option><option value="unknown">未核实</option></select></label><div id="updates-list" class="update-list"></div><p id="updates-note" class="fineprint" hidden></p></section>
-<section class="inventory-section"><div class="column-header compact"><h2>本地工具</h2><button class="text-button" data-run="inventory">重新扫描</button></div><div id="inventory-summary" class="inventory-summary"></div></section>
-</aside></div><footer>结果保存在本机，不自动安装或升级。</footer></section>
+</div><footer>结果保存在本机，不自动安装或升级。</footer></section>
 <section data-panel="history" hidden aria-labelledby="history-heading">
   <div class="history-heading">
     <h2 id="history-heading">推荐历史</h2>
+    <div class="history-options">
+    <select id="history-sort" aria-label="推荐历史排序">
+      <option value="time">推荐时间</option>
+      <option value="count">推荐次数</option>
+      <option value="stars">Star 数</option>
+    </select>
+    <button type="button" class="secondary small-button" id="history-direction" aria-label="切换为升序" title="当前降序，点击升序">↓</button>
     <select id="history-filter" aria-label="筛选推荐历史">
       <option value="all">全部项目</option>
       <option value="dismissed">不感兴趣</option>
     </select>
+    </div>
   </div>
   <div class="history-body">
     <div id="history-list" class="candidates" aria-live="polite"></div>
@@ -64,6 +141,76 @@
       <button id="history-next" type="button" class="secondary">下一页</button>
     </div>
   </div>
+</section>
+<section data-panel="installed" id="installed" hidden aria-labelledby="installed-heading">
+  <div class="history-heading">
+    <div>
+      <h2 id="installed-heading">已安装 <span id="installed-count"></span></h2>
+      <p id="update-coverage" class="fineprint" hidden></p>
+    </div>
+    <div class="history-options">
+      <button id="installed-refresh" type="button" class="secondary small-button">重新扫描</button>
+      <button id="check-updates" class="primary" type="button" data-run="updates">检查更新</button>
+      <button id="pause-updates" class="secondary" type="button" hidden>暂停检查</button>
+      <button id="stop-update-retry" class="secondary" type="button" hidden>取消自动续查</button>
+    </div>
+  </div>
+  <div id="update-progress" hidden>
+    <span id="update-progress-label" role="status"></span>
+    <progress id="update-meter" aria-labelledby="update-progress-label"></progress>
+  </div>
+  <div class="installed-grid">
+    <aside class="activity-column" aria-label="工具统计">
+      <section class="inventory-section" aria-label="已安装工具分类">
+        <div id="inventory-summary" class="inventory-summary"></div>
+        <button id="open-updates" type="button" class="text-button" aria-controls="updates-list" hidden></button>
+      </section>
+      <section class="usage-section">
+        <details id="usage-stats" open>
+          <summary>常用 Skills</summary>
+          <p id="coverage-period">最近 14 天 · 部分调用证据</p>
+          <div id="usage" class="usage-list"></div>
+        </details>
+        <button class="text-button" type="button" data-run="context">刷新统计</button>
+      </section>
+    </aside>
+  <div class="history-body installed-body">
+    <div class="installed-filters">
+      <input id="installed-query" type="search" aria-label="搜索已安装的工具" placeholder="搜索工具名称或仓库" autocomplete="off" spellcheck="false">
+      <select id="installed-kind" aria-label="筛选工具类型">
+        <option value="all">全部类型</option><option value="skill">Skill</option><option value="mcp">MCP</option><option value="plugin">插件</option><option value="project">项目</option>
+      </select>
+      <select id="update-filter" aria-label="筛选更新状态">
+        <option value="all">全部状态</option><option value="updates">只看更新</option><option value="attention">需要关注</option><option value="unknown">未核实</option>
+      </select>
+    </div>
+    <p id="installed-notice" class="fineprint" role="status" hidden></p>
+    <details id="update-overview" hidden>
+      <summary id="update-overview-label">更新概况</summary>
+      <div id="update-summary" class="status-strip"></div>
+    </details>
+  <div id="update-tools" hidden>
+    <div class="install-actions">
+      <label><input type="checkbox" id="select-updates" aria-label="全选当前筛选下可更新的项目">全选可更新项</label>
+      <span id="update-selection-count" role="status"></span>
+      <button type="button" id="copy-updates" class="secondary" disabled>复制更新提示词</button>
+    </div>
+    <p id="update-copy-result" role="status" hidden></p>
+    <textarea id="update-prompt" aria-label="Codex 更新提示词" readonly hidden rows="6"></textarea>
+  </div>
+  <div id="updates-list" class="update-list"></div><p id="updates-note" class="fineprint" hidden></p>
+  </div>
+  </div>
+</section>
+<section data-panel="efficiency" id="efficiency" hidden aria-labelledby="efficiency-heading">
+  <div class="history-heading diagnosis-heading">
+    <h2 id="efficiency-heading">效率诊断 <span id="efficiency-count"></span></h2>
+    <span id="diagnose-tip"><button type="button" id="refresh-efficiency" class="primary" data-run="diagnose" aria-describedby="diagnosis-mode" disabled>生成诊断</button></span>
+    <p id="diagnosis-mode"></p>
+    <p id="diagnosis-window" class="fineprint" hidden></p>
+  </div>
+  <div id="diagnosis-status" class="notice" role="status" aria-live="polite" hidden></div>
+  <div id="diagnosis-list"></div>
 </section>
 <section data-panel="calls" id="calls" hidden aria-labelledby="calls-heading">
   <div class="calls-heading">
@@ -89,7 +236,7 @@
   </details>
   <section class="calls-ledger" aria-labelledby="ledger-heading">
     <header class="calls-toolbar">
-      <h3 id="ledger-heading">推荐任务</h3>
+      <h3 id="ledger-heading">推荐与诊断</h3>
       <div class="calls-filters" hidden>
         <select id="calls-provider" aria-label="按额度来源筛选">
           <option value="all">全部来源</option>
@@ -127,7 +274,7 @@
   </label>
 </div>
 <div id="model-options">
-  <div class="model-grid">
+  <div class="model-grid provider-grid">
     <div>
       <label for="model-provider">额度来源</label>
       <select id="model-provider" name="model_provider" aria-describedby="model-cost">
@@ -135,24 +282,7 @@
         <option value="openai">OpenAI API</option>
       </select>
     </div>
-    <div id="codex-field">
-      <label for="codex-model">Codex 模型</label>
-      <div class="model-picker"><select id="codex-model" name="codex_model"></select>
-        <button type="button" class="page-refresh icon-button" data-model-refresh title="刷新模型列表" aria-label="刷新模型列表"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3v6h-6M3 21v-6h6M3 9a9 9 0 0 1 15-3l3 3M21 15a9 9 0 0 1-15 3l-3-3"/></svg></button></div>
-      <input type="text" id="custom-model" placeholder="输入模型 ID" aria-label="自定义 Codex 模型 ID" autocomplete="off" spellcheck="false" hidden>
-    </div>
-    <div id="api-field" hidden>
-      <label for="api-choice">API 模型</label>
-      <div class="model-picker"><select id="api-choice" name="api_model"></select>
-        <button type="button" class="page-refresh icon-button" data-model-refresh title="刷新模型列表" aria-label="刷新模型列表"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3v6h-6M3 21v-6h6M3 9a9 9 0 0 1 15-3l3 3M21 15a9 9 0 0 1-15 3l-3-3"/></svg></button></div>
-      <input type="text" id="api-model" placeholder="输入模型 ID" aria-label="自定义 API 模型 ID" autocomplete="off" spellcheck="false" hidden>
-    </div>
-    <div>
-      <label for="reasoning-effort">推理强度</label>
-      <select id="reasoning-effort" name="reasoning_effort"></select>
-    </div>
   </div>
-  <p id="model-status" role="status" hidden></p>
   <div id="key-field" hidden>
     <div class="key-header">
       <label for="api-key">OpenAI API Key</label>
@@ -166,7 +296,7 @@
     </div>
     <p id="api-test-status" role="status" aria-atomic="true" hidden></p>
   </div>
-  <p id="model-data">模型会收到近期对话标题、工作主题、工具使用统计、已安装工具名称和候选项目说明。GitHub 搜索只发送通用关键词。刷新页面和检查更新不调用模型。</p>
+  <p id="model-data">推荐和效率诊断共用额度来源、主模型与思考强度。模型会收到近期对话标题、工作主题、工具使用统计、已安装工具名称和候选项目说明。效率诊断仅在手动生成时运行，不发送完整对话。GitHub 搜索只发送通用关键词。刷新页面和检查更新不调用模型。</p>
 </div>
 <div id="github-field" hidden>
   <div class="key-header">
@@ -181,22 +311,6 @@
   <p id="github-token-help">留空可用环境变量、GitHub CLI 登录或匿名访问。保存的令牌优先使用，仅需读取公开仓库。</p>
   <p id="github-token-message" role="status" hidden></p>
 </div>
-<div class="setting-row">
-  <div>
-    <label for="work-days">工作分析范围</label>
-    <p id="work-days-help">近期工作按所选时间范围分析，优先参考最近 3 天。</p>
-  </div>
-  <div class="work-range">
-    <select id="work-days" name="work_days" aria-describedby="work-days-help">
-      <option value="1">最近 1 天</option><option value="3">最近 3 天</option>
-      <option value="7" selected>最近 7 天</option><option value="14">最近 14 天</option>
-      <option value="30">最近 30 天</option><option value="custom">自定义</option>
-    </select>
-    <label class="count-control" id="custom-range" hidden>
-      <input type="number" id="custom-days" value="7" min="1" max="365" step="1" required inputmode="numeric" aria-label="自定义天数（1–365）" disabled>天
-    </label>
-  </div>
-</div>
 <details id="interests" hidden>
   <summary>长期关注方向 <span id="interest-status" role="status"></span></summary>
   <div class="interest-intro">
@@ -207,20 +321,27 @@
 </details>
 <div class="setting-row">
   <div>
-    <label for="repeat-days">重复推荐间隔</label>
-    <p id="repeat-days-help">按仓库上次推荐时间计算。标为“不感兴趣”的仓库可在推荐历史中恢复。</p>
+    <label for="repeat-days">重复推荐策略</label>
+    <p id="repeat-days-help">智能模式优先发现新项目，保留值得再看的项目。选择固定间隔时，按仓库上次推荐时间计算。</p>
   </div>
   <select id="repeat-days" name="repeat_days" aria-describedby="repeat-days-help">
-    <option value="0" selected>不限制</option>
+    <option value="-2" selected>智能</option><option value="0">不限制</option>
     <option value="7">7 天内不重复</option><option value="30">30 天内不重复</option>
     <option value="90">90 天内不重复</option><option value="-1">永久不重复</option>
   </select>
 </div>
-<div class="setting-row count-setting"><div><label for="recommendation-count">推荐数量</label><p id="recommendation-count-help">每次最多推荐 1–30 个项目，默认 8 个。手动和定时生成均适用；合适项目较少时会少于设置值。</p></div><div class="count-control"><input type="number" id="recommendation-count" name="recommendation_count" min="1" max="30" step="1" value="8" required inputmode="numeric" aria-describedby="recommendation-count-help"><span>个</span></div></div><div class="setting-row">
-  <div><label for="min-stars">最低 Star 数</label>
-    <p id="min-stars-help">只推荐 Star 数大于或等于此值的 GitHub 仓库。填 0 表示不限，Skill 按所在仓库计算。</p>
+<div class="setting-row"><div><label for="recommend-hours">工具推荐</label><p>结合近期工作和长期方向，定期查找热门新项目及已有工具的增强方案。</p></div><select id="recommend-hours" name="recommend_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div><div class="setting-row"><div><label for="updates-hours">更新检查</label><p>检查已有工具是否有更新，不执行安装或升级。</p></div><select id="updates-hours" name="updates_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div>
+<div class="setting-row version-update">
+  <div>
+    <label for="auto-update">工具雷达自动更新</label>
+    <p id="auto-update-info">Windows 新安装默认开启，每 24 小时检查一次 GitHub 正式版。安装来源受管且文件未改动时自动升级，其他来源仅提示。</p>
+    <p id="auto-update-status" role="status" hidden></p>
   </div>
-  <div class="count-control"><input type="number" id="min-stars" name="min_stars" min="0" max="9007199254740991" step="1" value="0" required inputmode="numeric" aria-describedby="min-stars-help"><span>★</span></div>
+  <label class="toggle-control">
+    <input type="checkbox" id="auto-update" name="auto_update" role="switch" checked disabled aria-describedby="auto-update-info auto-update-status">
+    <span class="toggle-track" aria-hidden="true"></span><span id="auto-update-label" aria-hidden="true">开启</span>
+  </label>
 </div>
-<div class="setting-row"><div><label for="recommend-hours">工具推荐</label><p>结合近期工作和长期方向，定期查找热门新项目及已有工具的增强方案。</p></div><select id="recommend-hours" name="recommend_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div><div class="setting-row"><div><label for="updates-hours">更新检查</label><p>检查已有工具是否有更新，不执行安装或升级。</p></div><select id="updates-hours" name="updates_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div></form><details class="settings-note"><summary>后台运行方式</summary><p>后台任务每 15 分钟判断是否到达所选周期。Windows 已登录、电脑清醒且有网络时即可运行，关闭 Codex 也会继续检查。电脑休眠或离线期间可能延后。</p><p>关闭周期不会中断已经开始的检查。每次运行只记录本地结果，不自动安装、升级或发布内容。</p></details><div class="settings-footer"><span id="version">工具雷达 0.10.3</span><span>本地运行</span></div></section>
+</form><details class="settings-note"><summary>后台运行方式</summary><p>后台任务每 15 分钟判断是否到达所选周期。Windows 已登录、电脑清醒且有网络时即可运行，关闭 Codex 也会继续检查。电脑休眠或离线期间可能延后。</p><p>关闭周期不会中断已经开始的检查。工具雷达自动更新只升级雷达本身。已安装工具的更新检查只读，需另行确认升级。</p></details><div class="settings-footer"><span id="version">工具雷达 1.0.0</span><span>本地运行</span></div></section>
+<footer class="app-credit">Designed by +羊 and codex</footer>
 </main><script type="module">/*SCRIPT*/</script></body></html>
