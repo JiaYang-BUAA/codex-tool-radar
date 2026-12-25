@@ -1,6 +1,7 @@
 """Exercise the Windows release in a private tree, never in the maintainer's out/."""
 from hashlib import sha256
 import os
+import re
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
@@ -52,6 +53,17 @@ class ReleaseTests(unittest.TestCase):
         version = package.verify_runtime.check_source(source)
         if os.name == 'nt':
             package.verify_runtime.probe(source / package.PLUGIN, version, portable=True)
+
+    def test_packaged_readmes_include_their_screenshots(self):
+        package.package(self.root)
+        with ZipFile(self.archive) as bundle:
+            prefix = package.NAME + '/'
+            for document in ('README.md', 'README.en.md'):
+                markdown = bundle.read(prefix + document).decode('utf-8')
+                images = set(re.findall(r'!\[[^\]]*\]\((docs/images/[^)]+)\)', markdown))
+                self.assertTrue(images, document)
+                for image in images:
+                    self.assertTrue(bundle.read(prefix + image).startswith(b'\x89PNG\r\n\x1a\n'), image)
 
     def test_license_and_notices_preserve_the_runtime_layout(self):
         package.package(self.root)

@@ -19,7 +19,9 @@ ZIP = NAME + '-Windows.zip'
 CHECKSUM = 'SHA256SUMS.txt'
 FILES = [
     '.agents/plugins/marketplace.json', 'README.md', 'README.en.md', 'CHANGELOG.md', 'LICENSE',
-    'DEVELOPMENT.md', 'docs/USAGE.md', 'docs/images/radar.png',
+    'DEVELOPMENT.md', 'docs/USAGE.md',
+    *('docs/images/'+name+'.png' for name in (
+        'radar', 'diagnosis', 'history', 'installed', 'calls', 'settings')),
     'install.ps1', 'update.ps1', 'uninstall.ps1', 'check.ps1',
     'install.cmd', 'update.cmd', 'uninstall.cmd', 'check.cmd',
     'scripts/manage.ps1', 'scripts/verify_runtime.py', 'scripts/launch.cmd',
