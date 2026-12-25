@@ -3,6 +3,7 @@ import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {JSDOM} from 'jsdom';
 import {webcrypto} from 'node:crypto';
 const html=await readFile('index.html','utf8');
+const uiVersion = JSON.parse(await readFile('package.json','utf8')).version;
 const dom=new JSDOM(html,{url:'https://local-ui.invalid'});
 const calls=[];
 const timers = new Map();
@@ -40,7 +41,7 @@ function fakeSnapshot() {
     return {...item,id};
   });
   const installed = {items:results.map(({id,name,kind})=>({id,name,kind})),refreshing:false};
-  return {reports:{...reports,updates:{...reports.updates,results}},installed,settings:savedSettings,version:'1.0.0',...modelInfo};
+  return {reports:{...reports,updates:{...reports.updates,results}},installed,settings:savedSettings,version:uiVersion,...modelInfo};
 }
 class FakeApp{addEventListener(){}getHostContext(){return {theme:'light'}}async connect(){}async callServerTool(args){calls.push(args);let data;if(args.name==='radar_snapshot')data=fakeSnapshot();else if(args.name==='radar_installed')data=fakeSnapshot().installed;else if(args.name==='radar_run')data={job_id:'job',status:'running',action:args.arguments.action};else if(args.name==='radar_job')data={status:'completed',action:'recommend',result:reports.recommend};else if(args.name==='radar_key_public'){
   const pair=await webcrypto.subtle.generateKey({name:'RSA-OAEP',modulusLength:3072,
@@ -92,7 +93,7 @@ assert.equal(calls.filter(c => c.name === 'radar_snapshot').length, 1);
 assert.equal(timers.size, 1);
 const d=dom.window.document;
 const headingVersion = d.querySelector('.brand-title h1 + #brand-version');
-assert.equal(headingVersion.textContent, 'v' + JSON.parse(await readFile('package.json','utf8')).version);
+assert.equal(headingVersion.textContent, 'v' + uiVersion);
 assert.equal(d.querySelector('#version').textContent, '工具雷达 ' + headingVersion.textContent.slice(1));
 const settled = () => new Promise(resolve=>setImmediate(resolve));
 assert.equal(d.querySelector('#save-settings'),null);
@@ -571,6 +572,54 @@ assert.equal(d.querySelector('.toggle-state').textContent,'开启');
   modelInfo.scheduler = {self_update:{status:'ahead',version:'0.10.3'}};
   await api.snapshot();
   assert.match(d.querySelector('#auto-update-status').textContent,/本机版本高于公开正式版/);
+  // Opening an upgraded service does not replace the HTML already in an existing window.
+  const versionNotice = d.querySelector('#upgrade-notice');
+  const refresh = d.querySelector('#refresh');
+  const installed = version => ({active_version:version,self_update:{status:'installed',version}});
+  const next = uiVersion.replace(/\d+$/, patch=>String(Number(patch)+10));
+  const before = calls.length;
+  assert.ok(versionNotice.hidden);
+  modelInfo.scheduler = installed(next);
+  await api.snapshot();
+  assert.match(versionNotice.textContent,/后台仍在运行.*右键左侧「工具雷达」，选择「刷新」/);
+  assert.ok(versionNotice.textContent.includes(uiVersion));
+  modelInfo.version = next;
+  modelInfo.diagnosis_run = {status:'running'};
+  await api.snapshot();
+  assert.ok(versionNotice.hidden);
+  modelInfo.diagnosis_run = null;
+  modelInfo.github_token_saved = false;
+  const token = d.querySelector('#github-token');
+  token.value = 'unsaved-draft';
+  await api.snapshot();
+  assert.equal(token.value,'unsaved-draft');
+  assert.ok(versionNotice.hidden);
+  token.value = '';
+  token.oninput();
+  assert.equal(versionNotice.hidden,false);
+  assert.ok(versionNotice.textContent.includes(next));
+  assert.equal(versionNotice.textContent,'发现新版本 v' + next + '，请右键左侧「工具雷达」，选择「刷新」即可生效。');
+  assert.equal(headingVersion.textContent,'v' + uiVersion);
+  assert.equal(d.querySelector('#version').textContent,'工具雷达 ' + uiVersion);
+  await refresh.onclick();
+  assert.equal(versionNotice.hidden,false);
+  assert.equal(d.querySelector('#connection-error').hidden,true);
+  assert.equal(calls.slice(before).filter(c=>['radar_run','radar_settings','radar_github_token'].includes(c.name)).length,0);
+  modelInfo.version = '0.14.0';
+  delete modelInfo.scheduler;
+  await api.snapshot();
+  assert.match(versionNotice.textContent,/后台仍在运行 v0\.14\.0/);
+  modelInfo.version = 'not-a-version';
+  await api.snapshot();
+  assert.ok(versionNotice.hidden);
+  delete modelInfo.version;
+  delete modelInfo.github_token_saved;
+  delete modelInfo.diagnosis_run;
+  modelInfo.scheduler = installed(uiVersion);
+  await api.snapshot();
+  assert.ok(versionNotice.hidden);
+  assert.equal(d.querySelector('#auto-update-status').textContent,'已更新到 v' + uiVersion);
+  console.log('PASS: front-end and service version transitions, stale connections, draft retention, busy tasks and read-only refresh.');
   // A second open window switched it off. Changing a different field must respect that.
   savedSettings.auto_update = false;
   const oldMin = d.querySelector('#min-stars').value;
@@ -1284,7 +1333,7 @@ Object.defineProperty(coldDom.window, 'parent', {value: {}});
 let coldReads = 0;
 class ColdHost extends FakeApp {
   async connect() {
-    this.ontoolresult({structuredContent: {version: '1.0.0'}});
+    this.ontoolresult({structuredContent: {version: uiVersion}});
   }
   async callServerTool() {
     coldReads++;
@@ -1804,9 +1853,18 @@ for (const page of ['history','installed','efficiency','calls','settings','works
   details.open=true;
   assert.match(details.textContent,/同类文件多次转换.*记录变更.*逐页导出.*Python/);
   assert.equal(details.querySelector('svg, img'),null);
-  assert.equal(details.querySelectorAll('.trial-steps li').length,3);
-  assert.match(details.textContent,/试用步骤.*对比尺寸.*检查是否漏掉变更.*接入条件.*3.11.*使用限制.*需人工复核/);
-  assert.doesNotMatch(details.textContent,/对比两版图纸/);
+  assert.equal(details.querySelector('ol'),null);
+  assert.match(details.textContent,/接入条件.*3.11.*使用限制.*需人工复核/);
+  assert.doesNotMatch(details.textContent,/对比两版图纸|试用步骤|对比尺寸|检查是否漏掉变更/);
+  assert.doesNotMatch(w.document.getElementById(details.querySelector('summary').dataset.explained).textContent,/试用/);
+  // Older cached reports can contain quick_start as their only extra field.
+  snapshot.reports.recommend={...report,candidates:[candidate,{project_name:'Legacy',quick_start:'历史试用内容'}]};
+  await panel.snapshot();
+  assert.equal(w.document.querySelectorAll('.candidate-details').length,1);
+  assert.match(get('#candidates').textContent,/Legacy/);
+  assert.doesNotMatch(get('#candidates').textContent,/历史试用内容/);
+  snapshot.reports.recommend=report;
+  await panel.snapshot();
   assert.ok(get('.candidate-scenario').textContent.includes('对比两版图纸'));
   assert.equal(starts.length,0);
   assert.match(get('#discovery-stats').textContent,/复用上轮候选.*复用候选评估.*1 分 10 秒/);

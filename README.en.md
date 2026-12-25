@@ -1,5 +1,11 @@
 # Codex Tool Radar
 
+[![Latest release](https://img.shields.io/github/v/release/JiaYang-BUAA/codex-tool-radar)](https://github.com/JiaYang-BUAA/codex-tool-radar/releases/latest)
+[![Windows CI](https://github.com/JiaYang-BUAA/codex-tool-radar/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JiaYang-BUAA/codex-tool-radar/actions/workflows/ci.yml)
+[![Windows](https://img.shields.io/badge/platform-Windows-0078D4)](https://github.com/JiaYang-BUAA/codex-tool-radar/releases/latest/download/codex-tool-radar-Windows.zip)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)](https://www.python.org/downloads/windows/)
+[![MIT](https://img.shields.io/badge/license-MIT-2EA44F)](LICENSE)
+
 [中文](README.md) · [Windows ZIP](https://github.com/JiaYang-BUAA/codex-tool-radar/releases/latest/download/codex-tool-radar-Windows.zip) · [Releases](https://github.com/JiaYang-BUAA/codex-tool-radar/releases)
 
 Discover GitHub projects based on recent Codex work. Review suggestions, copy an installation prompt for selected repositories, see which skills you use and check upstream changes. The interface is in Chinese.
@@ -8,7 +14,7 @@ Edit the lookback period, project limit, model, reasoning effort and minimum Sta
 
 New installs use **智能** (smart repeats). When matches are comparable, Tool Radar aims for about 70% first-time recommendations. A newer push, a different need or a **有用** (useful) vote can bring a project back. Existing preferences, including **不限制** (unrestricted), are preserved.
 
-Open **查看详情** for a workflow comparison, a small trial with acceptance checks, setup requirements and limitations where available. Expanding a card makes no model call. **换一批** reuses candidates for up to six hours without a new repository search. It still checks GitHub metadata and files. AI mode may use one more billable ranking call. Generate a fresh list after changing the work window or analysis settings. Windows protects the candidate queue with per-user DPAPI. Exact ranking inputs can reuse a decision for one hour. Previews do not count as recommendations.
+Open **查看详情** for a workflow comparison, setup requirements and limitations where available. Expanding a card makes no model call. **换一批** reuses candidates for up to six hours without a new repository search. It still checks GitHub metadata and files. AI mode may use one more billable ranking call. Generate a fresh list after changing the work window or analysis settings. Windows protects the candidate queue with per-user DPAPI. Exact ranking inputs can reuse a decision for one hour. Previews do not count as recommendations.
 
 The **效率诊断** tab reviews repeated work across up to 30 conversations from the last 14 days. A manual review uses the same main model, reasoning effort and quota source as recommendations. The separate search planning model does not apply. With sufficient activity it makes at most one model request using filtered session titles, tool-use summaries, tool names and selected previous candidate descriptions. In local rules mode no model is called. Each review offers up to four suggestions and copyable trial prompts. Refreshing local statistics or opening the tab never starts a model request. Tool Radar favors related and complementary tools after at least three successful uses of an identified installation across two or more sessions. When no reliable installation or presence date is available, tracking starts at first observation.
 
@@ -50,7 +56,7 @@ codex plugin list --marketplace jiayang-tool-radar --json
 
 ## Update or uninstall
 
-New Windows installations enable **工具雷达自动更新** on the first dashboard visit. The plugin checks the latest stable release every 24 hours and retains existing users’ preferences. Managed installations with a matching file receipt can update automatically. Other sources receive a notification only. This switch does not install or upgrade third-party recommendations.
+New Windows installations enable **工具雷达自动更新** on the first dashboard visit. The plugin checks the latest stable release every 24 hours and retains existing users’ preferences. Managed installations with a matching file receipt can update automatically. Other sources receive a notification only. Compatible running services switch builds between requests when idle. Right-click **工具雷达** in the left sidebar and select **刷新** to load the new interface. Legacy 1.0.0 connections require a one-time reconnection. This switch does not install or upgrade third-party recommendations.
 
 Version 1.0.0 includes runtime files added in 0.14.0. If an older updater flags the file list change, use the new package or your original marketplace for a manual upgrade.
 
@@ -61,3 +67,7 @@ Run `uninstall.cmd` to remove this standalone plugin and keep local settings, hi
 [Development](DEVELOPMENT.md) · [Privacy and troubleshooting in Chinese](docs/USAGE.md) · [Third-party notices](plugins/codex-tool-radar/THIRD_PARTY_NOTICES.txt)
 
 Community project, unaffiliated with OpenAI.
+
+## License
+
+Codex Tool Radar is released under the [MIT License](LICENSE). Bundled third-party software retains its [original licenses](plugins/codex-tool-radar/THIRD_PARTY_NOTICES.txt).

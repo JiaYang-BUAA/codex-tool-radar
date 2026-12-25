@@ -18,6 +18,12 @@ from .state import _replace, atomic_json, read_json
 MARKETS = ('jiayang-tool-radar', 'jiayang-local')
 RECEIPT = '.codex-tool-radar-files.json'
 RESULT = 'self-update.json'
+LIVE = 'hot-runtime.json'
+# A fixed inventory also keeps imports confined to the same installed package.
+# Adding or removing runtime files requires a full installer, as before.
+RUNTIME = releases.REQUIRED | {'radar/'+name+'.py' for name in (
+    'ai_diagnosis batches efficiency identity installed projects releases self_update '
+    'update_run workflow_evidence').split()}
 STATES = {'checking','current','ahead','installed','manual','busy','changed','integrity',
           'network','failed','unavailable','rollback','repair'}
 
@@ -89,6 +95,8 @@ def _probe(folder, version):
     # Validate the staged MCP endpoint with a disposable profile and fixed interpreter.
     cli = Path(sys.executable).with_name('python.exe') if os.name=='nt' else Path(sys.executable)
     requests = [('initialize',{'protocolVersion':'2025-06-18','clientInfo':{'name':'check','version':'1'},'capabilities':{}}),
+                ('tools/list',{}), ('resources/list',{}),
+                ('resources/read',{'uri':'ui://tool-radar/app.html'}),
                 ('resources/read',{'uri':f'ui://tool-radar/{version}/app.html'}),
                 ('tools/call',{'name':'radar_snapshot','arguments':{}})]
     payload = ''.join(json.dumps(dict(jsonrpc='2.0',id=i,method=m,params=a))+'\n'
@@ -96,8 +104,18 @@ def _probe(folder, version):
     with tempfile.TemporaryDirectory() as profile:
         lines = _command([str(cli),'-I','-S','-B','-X','utf8','./scripts/server.py'], profile,
                          cwd=folder, input=payload).splitlines()
-    a,b,c = [json.loads(line)['result'] for line in lines]
-    if (not b.get('contents') or a['serverInfo']['version']!=version or 'data-tab="workspace"' not in b['contents'][0]['text']
+    responses = [json.loads(line)['result'] for line in lines]
+    if len(responses) != 6:
+        raise RuntimeError('Incomplete MCP validation')
+    a,tools,resources,b,alias,c = responses
+    stable = 'ui://tool-radar/app.html'
+    if (not any(t['name']=='radar_open' and t['_meta']['ui']['resourceUri']==stable for t in tools['tools'])
+            or not any(r['uri']==stable for r in resources['resources'])
+            or not b.get('contents') or a['serverInfo']['version']!=version or 'data-tab="workspace"' not in b['contents'][0]['text']
+            or b['contents'][0]['uri'] != stable
+            or alias['contents'][0]['uri'] != requests[4][1]['uri']
+            or alias['contents'][0]['text'] != b['contents'][0]['text']
+            or f'<span id="version">工具雷达 {version}</span>' not in b['contents'][0]['text']
             or c['structuredContent']['version']!=version):
         raise RuntimeError('MCP validation failed')
 
@@ -106,12 +124,38 @@ def _fingerprints(files):
     return {k:sha256(v).hexdigest() for k,v in files.items()}
 
 
-def _activate(home, root, market, version):
+def _bundle_hash(hashes):
+    return sha256(json.dumps(hashes, sort_keys=True).encode('ascii')).hexdigest()
+
+
+def verify_cache(root, digest):
+    """Check the complete committed cache before importing from a newer version."""
+    if root.resolve() != root:
+        raise ValueError('Unexpected cache path')
+    hashes = {}
+    # A package directory, .pyd or unlisted module could take precedence over
+    # a checked .py file. __pycache__ is ignored by the isolated launcher.
+    modules = root/'radar'
+    if modules.resolve()!=modules or any(
+            path.name != '__pycache__' and ('radar/'+path.name not in RUNTIME or not path.is_file())
+            for path in modules.iterdir()):
+        raise ValueError('Unexpected module in plugin cache')
+    for name in RUNTIME:
+        path = root/name
+        if path.resolve() != path or not path.is_file() or path.stat().st_size > 8_000_000:
+            raise ValueError('Unexpected runtime file')
+        hashes[name] = sha256(path.read_bytes()).hexdigest()
+    if _bundle_hash(hashes) != digest:
+        raise ValueError('Runtime changed')
+
+
+def _activate(home, root, market, version, *, digest):
     from .scheduler import configure_windows_task, _task_target
     _cli(home, 'add', releases.NAME+'@'+market)
     if _record(home, market).get('version') != version:
         raise RuntimeError('Version mismatch')
     new_root = root.with_name(version)
+    verify_cache(new_root, digest)
     _probe(new_root, version)
     info = configure_windows_task(home, new_root, True)
     atomic_json(home/'tool-radar'/'schedule-info.json', {**info,'target':_task_target(home,new_root),
@@ -129,7 +173,7 @@ def _upgrade(home, root, release):
     receipt = folder.parent.parent/RECEIPT
     trusted = read_json(receipt, {}, max_bytes=256_000)
     incoming = releases.download(release)
-    if set(incoming)!=set(trusted) or not releases.REQUIRED.issubset(incoming):
+    if set(incoming)!=set(trusted) or set(incoming)!=RUNTIME:
         return 'manual'  # New launcher / changed runtime layout needs full installation.
     original = {}
     for name in incoming:
@@ -161,6 +205,9 @@ def _upgrade(home, root, release):
     _replace(home/'tool-radar'/'self-update-previous.zip',backup.getvalue())
     changed = []
     activation_started = False
+    receipt_written = False
+    fingerprints = _fingerprints(incoming)
+    digest = _bundle_hash(fingerprints)
     try:
         for name,data in incoming.items():
             if data != original[name]:
@@ -173,8 +220,12 @@ def _upgrade(home, root, release):
         if any((folder/n).resolve()!=folder/n or (folder/n).read_bytes()!=b for n,b in incoming.items()):
             raise RuntimeError('Source changed')
         activation_started = True
-        _activate(home,root,market,version)
-        atomic_json(receipt,_fingerprints(incoming),backup=False)
+        _activate(home,root,market,version,digest=digest)
+        atomic_json(receipt,fingerprints,backup=False)
+        receipt_written = True
+        # Publish only after CLI activation, cache verification, task and receipt.
+        # Old connections serve their in-memory copy until this atomic commit.
+        atomic_json(home/'tool-radar'/LIVE, dict(market=market,version=version,sha256=digest),backup=False)
         return 'installed'
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, IndexError, AttributeError, subprocess.SubprocessError):
         try:
@@ -187,7 +238,12 @@ def _upgrade(home, root, release):
                 return 'changed'
             if any((folder/n).resolve()!=folder/n or (folder/n).read_bytes()!=b for n,b in original.items()):
                 return 'repair'
-            _activate(home,root,market,__version__)
+            if receipt_written:
+                atomic_json(receipt,trusted,backup=False)
+            _activate(home,root,market,__version__,digest=_bundle_hash(trusted))
+            # A connection may have been opened briefly on the rejected build.
+            atomic_json(home/'tool-radar'/LIVE, dict(market=market,version=__version__,
+                        sha256=_bundle_hash(trusted),rollback_from=version),backup=False)
             return 'rollback'
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, IndexError, AttributeError, subprocess.SubprocessError):
             return 'repair'
@@ -200,8 +256,12 @@ def check_due(home, root, now):
     home, root = Path(home), Path(root)
     state = home/'tool-radar'
     info = summary(state)
-    if info and 0 <= (now - datetime.fromisoformat(info['checked_at'])).total_seconds() < 86400:
-        return None
+    if info:
+        # A busy user task defers installation to the next scheduled check,
+        # without making every concurrent panel refresh a network trigger.
+        interval = 900 if info['status'] == 'busy' else 86400
+        if 0 <= (now - datetime.fromisoformat(info['checked_at'])).total_seconds() < interval:
+            return None
     if not load_settings(home).get('auto_update'):
         return None
     record = dict(status='checking',checked_at=now.isoformat())

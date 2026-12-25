@@ -20,13 +20,21 @@ try {
   if (!listed.tools.find(t=>t.name==='radar_run').inputSchema.properties.action.enum.includes('diagnose'))
     throw Error('Missing manual diagnosis');
   const entry = listed.tools.find(tool => tool.name === 'radar_open');
+  const stableUri = 'ui://tool-radar/app.html';
+  if (entry._meta.ui.resourceUri !== stableUri || entry._meta['openai/outputTemplate'] !== stableUri ||
+      !(await client.listResources()).resources.some(r => r.uri === stableUri))
+    throw Error('The sidebar must advertise the stable panel URI');
   const resource = await client.readResource({ uri: entry._meta.ui.resourceUri });
   const opened = await client.callTool({ name: 'radar_open' });
   if (opened.isError || !opened.structuredContent?.version || opened.structuredContent?.reports) {
     throw Error('Opening the panel must return only the version');
   }
-  if (!resource.contents[0].text.includes('工具雷达')) throw Error('Missing UI');
+  const version = JSON.parse(readFileSync(new URL('.codex-plugin/plugin.json', root), 'utf8')).version;
+  if (opened.structuredContent.version !== version || resource.contents[0].uri !== stableUri ||
+      !resource.contents[0].text.includes(`<span id="version">工具雷达 ${version}</span>`))
+    throw Error('Opening tool, panel and manifest versions must match');
   const initial = (await client.callTool({name:'radar_snapshot',arguments:{}})).structuredContent;
+  if (initial.version !== version) throw Error('Stale snapshot');
   if (initial.settings.work_days !== 7 || initial.settings.repeat_days !== -2) throw Error('Invalid defaults');
   if (initial.recommendation_failures?.length !== 0) throw Error('New home contains failures');
   if (initial.api_key_source === 'none') {
@@ -51,9 +59,11 @@ try {
   if (!page.querySelector('[data-tab="efficiency"]') || !page.querySelector('[data-panel="efficiency"] #refresh-efficiency')
       || workspace.querySelector('#diagnosis-list')) throw Error('Missing dedicated efficiency page');
   page.defaultView.close();
-  for (const v of ['0.14.0','0.13.1','0.13.0','0.12.5','0.9.0','0.9.1','0.9.2','0.9.3','0.9.4']) {
-    const previous = await client.readResource({uri:'ui://tool-radar/'+v+'/app.html'});
-    if (previous.contents[0].text !== resource.contents[0].text) throw Error('Old panel resource mismatch');
+  for (const v of [version,'1.0.0','0.14.0','0.13.1','0.13.0','0.12.5','0.9.0','0.9.1','0.9.2','0.9.3','0.9.4']) {
+    const uri = 'ui://tool-radar/'+v+'/app.html';
+    const previous = await client.readResource({uri});
+    if (previous.contents[0].uri !== uri || previous.contents[0].text !== resource.contents[0].text)
+      throw Error('Panel resource mismatch at ' + uri);
   }
   if (initial.recommendation_run !== null || !resource.contents[0].text.includes('resume-recommend'))
     throw Error('Bad initial resume state');

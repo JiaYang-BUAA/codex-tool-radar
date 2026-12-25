@@ -118,12 +118,17 @@ def probe(folder, version, *, portable=False):
     if (not Path(executable).is_absolute() or not Path(executable).is_file()
             or not re.fullmatch(r'python(?:3(?:\.\d+)?)?t?\.exe', Path(executable).name, re.I)):
         raise InstallError('找不到插件配置的 Python。请重新运行 install.cmd 绑定当前 Python 3.11+。')
-    uri = f'ui://tool-radar/{version}/app.html'
+    # Pre-1.0.1 hosts advertise a versioned URL. New builds must also serve it
+    # for desktop sessions and updaters that cached the previous protocol.
+    uris = [f'ui://tool-radar/{version}/app.html']
+    hot = numeric_version(version) >= (1, 0, 1)
+    if hot:
+        uris.insert(0, 'ui://tool-radar/app.html')
     calls = [
         ('initialize', {'protocolVersion':'2025-06-18', 'capabilities':{},
                         'clientInfo':{'name':'tool-radar-check','version':'1'}}),
         ('tools/list', {}),
-        ('resources/read', {'uri':uri}),
+        *(('resources/read', {'uri':uri}) for uri in uris),
         ('tools/call', {'name':'radar_snapshot', 'arguments':{}}),
     ]
     payload = ''.join(json.dumps(dict(jsonrpc='2.0', id=i, method=method, params=params)) + '\n'
@@ -135,11 +140,16 @@ def probe(folder, version, *, portable=False):
         result = command([executable, *config['args']], cwd=folder, env=environment, input=payload)
     try:
         replies = [json.loads(line) for line in result.stdout.splitlines()]
-        info, tools, page, snapshot = [row['result'] for row in replies]
+        info, tools, *pages, snapshot = [row['result'] for row in replies]
+        html = pages[0]['contents'][0]['text']
         valid = (result.returncode == 0 and info['serverInfo']['version'] == version
-                 and any(t['name'] == 'radar_open' and t['_meta']['ui']['resourceUri'] == uri for t in tools['tools'])
-                 and 'data-tab="workspace"' in page['contents'][0]['text']
-                 and 'data-tab="settings"' in page['contents'][0]['text']
+                 and any(t['name'] == 'radar_open' and t['_meta']['ui']['resourceUri'] == uris[0] for t in tools['tools'])
+                 and len(pages) == len(uris)
+                 and all(page['contents'][0]['uri'] == uri and page['contents'][0]['text'] == html
+                         for uri, page in zip(uris, pages))
+                 and 'data-tab="workspace"' in html and 'data-tab="settings"' in html
+                 and (not hot or (f'<span id="version">工具雷达 {version}</span>' in html
+                                  and snapshot['structuredContent']['version'] == version))
                  and isinstance(snapshot['structuredContent']['settings'], dict))
     except (KeyError, IndexError, TypeError, ValueError):
         valid = False
@@ -352,7 +362,7 @@ def manage(action, github=False):
                     if result.get('marketplaceName') != MARKET:
                         raise InstallError('插件市场名称不匹配。')
                 activate(expected)
-    print('请在桌面端新开本地会话，从左侧「更多」打开工具雷达。若仍看到旧版，请保存工作后正常重启客户端。')
+    print('请从左侧打开「工具雷达」，核对标题旁的版本号。若仍显示旧界面，请右键左侧「工具雷达」，选择「刷新」。')
 
 
 if __name__ == '__main__':

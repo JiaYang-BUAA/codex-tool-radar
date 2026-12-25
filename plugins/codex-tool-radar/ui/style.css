@@ -344,9 +344,6 @@ h2 { font-size: 18px; line-height: 1.4; }
 .workspace-fold > summary { color: var(--ink); font-weight: 600; }
 .candidate-details .insights { gap: 10px 18px; padding: 16px 18px; }
 .candidate-details dd { white-space: pre-line; }
-.trial-steps { margin: 0; padding-left: 1.45em; }
-.trial-steps li + li { margin-top: 4px; }
-.trial-steps li::marker { color: var(--accent); font-weight: 600; }
 .diagnosis-heading { row-gap: 4px; }
 #efficiency-count { margin-inline-start: 4px; font-size: 14px; color: var(--muted); font-weight: 500; }
 #diagnose-tip { display: flex; border-radius: 8px; }

@@ -172,8 +172,9 @@ def stale_service(home, root, info):
     if Path(root).resolve() != cached/__version__:
         return False
     try:
-        return (len(version.split('.')) == 3 and tuple(map(int,version.split('.'))) >
-                tuple(map(int,__version__.split('.'))))
+        return (len(version.split('.')) == 3 and version != __version__ and
+                (tuple(map(int,version.split('.'))) > tuple(map(int,__version__.split('.')))
+                 or not (Path(root)/'scripts/radar.py').is_file()))
     except ValueError:
         return False
 
@@ -241,7 +242,7 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
         except (ValueError, OSError):
             info = {}
         if stale_service(home, root, info):
-            raise BusyError('工具雷达已升级，请重新打开后再保存设置。')
+            raise BusyError('工具雷达已升级，请右键左侧「工具雷达」，选择「刷新」后再保存设置。')
         enabled = bool(recommend_hours or updates_hours or values.get('auto_update'))
         was_enabled = info.get('registered') is True
         target = _task_target(home, root) if enabled or was_enabled else None
@@ -336,6 +337,10 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
     home, root = Path(home), Path(root)
     state = home/'tool-radar'
     with process_lock(state/'run.lock'):
+        # Queued work may have been overtaken by a completed update. Never
+        # replace a prior result with a launch from a retired installation.
+        if installed_market(home, root) and stale_service(home, root, read_json(state/'schedule-info.json', {})):
+            raise BusyError('工具雷达已更新，请刷新后再试。')
         instant = scheduled_at or now()
         runs = _read_runs(state, instant)
         if scheduled_at is not None:

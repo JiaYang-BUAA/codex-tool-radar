@@ -1,6 +1,6 @@
 import {App,applyDocumentTheme,applyHostStyleVariables} from '@modelcontextprotocol/ext-apps';
 import {OpenAIExtensions} from '@openai/mcp-extensions/app';
-const version = '1.0.0';
+const version = '1.0.9';
 const app = new App({name: 'codex-tool-radar', version}, {}, {autoResize: false});
 new OpenAIExtensions(app);
 const defaultModel = 'gpt-6.2-sol';
@@ -33,7 +33,8 @@ const state = {
   savingKey: false,
   settingsDirty: false,
   settingsLoaded: false,
-  version,
+  serviceVersion: '',
+  installedVersion: '',
 };
 const embedded = window.parent !== window;
 let snapshotRequest;
@@ -422,28 +423,14 @@ function renderDiscovery(report) {
 $('#discovery').ontoggle = renderDiscoveryLog;
 $('#discovery-query').oninput = renderDiscoveryLog;
 
-function trialSteps(text) {
-  // Only split explicit lists. Preserve decimals, tool versions and ordinary prose.
-  const value = text.trim();
-  let parts = [];
-  if (/^①/.test(value)) parts = value.split(/[①②③④⑤⑥]/u).slice(1);
-  else if (value.includes('\n')) parts = value.split(/\n+/);
-  parts = parts.map(t => t.trim().replace(/^(?:\d[.、)]\s+|[-•]\s+)/,'')).filter(Boolean);
-  if (parts.length < 2 || parts.length > 6) return document.createTextNode(value);
-  const list = el('ol','trial-steps');
-  for (const text of parts) list.append(el('li','',text));
-  return list;
-}
-
 function candidateDetails(c, scenario, description) {
   const seen = new Set([scenario,description]);
   const details = el('details','candidate-details');
   const fields = el('dl','insights');
-  for (const [label,value,steps] of [
+  for (const [label,value] of [
     ['推荐理由', c.reason],
     ['适用场景', c.use_case],
     ['和现有工具相比', c.existing_tools_comparison],
-    ['试用步骤', c.quick_start, true],
     ['接入条件', c.installation_requirements || c.requirements || c.integration_notes],
     ['使用限制', c.limitations],
   ]) {
@@ -452,14 +439,11 @@ function candidateDetails(c, scenario, description) {
     seen.add(text);
     if (scenario && text.startsWith(scenario)) text = text.slice(scenario.length).trim();
     if (!text || text === description) continue;
-    const detail = el('dd');
-    if (steps) detail.append(trialSteps(text));
-    else detail.textContent = text;
-    fields.append(el('dt','',label),detail);
+    fields.append(el('dt','',label),el('dd','',text));
   }
   if (!fields.childElementCount) return null;
   const summary = el('summary','','查看详情');
-  explain(summary,'project-details','展开查看对比和试用建议。只读取已有内容，不调用模型，也不会自动执行这些步骤。');
+  explain(summary,'project-details','查看推荐理由、工具对比、接入条件和使用限制。展开不会调用模型。');
   details.append(summary,fields);
   return details;
 }
@@ -1961,11 +1945,13 @@ async function githubAction(action) {
 $('#github-token').oninput = $('#github-token').onchange = () => {
   githubMessage('#github-token-message','');
   updateGithubControls();
+  renderUpgradeNotice();
 };
 $('#remove-github-token').onclick = () => {
   github.remove = !github.remove;
   githubMessage('#github-token-message','');
   updateGithubControls();
+  renderUpgradeNotice();
 };
 $('#save-github-token').onclick = () => githubAction('token');
 $('#refresh-github').onclick = () => githubAction('quota');
@@ -2127,18 +2113,40 @@ function updateControls() {
     control.disabled = state.savingKey || !state.settingsLoaded || (control.id === 'auto-update' && updateSetup === 'pending') || (control.id === 'api-key' && state.removeKey) || Boolean(control.closest('#settings-form [hidden], #recommend-controls [hidden]'));
   }
   updateGithubControls();
+  renderUpgradeNotice();
 }
 
 let releaseInfo;
 let updateSetup = '';
+function releaseVersion(value) {
+  return typeof value === 'string' && /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/.test(value) ? value : '';
+}
+function newer(a, b) {
+  return a && b && a.localeCompare(b, 'en', {numeric:true}) > 0;
+}
+function renderUpgradeNotice() {
+  const running = state.serviceVersion;
+  let text = '';
+  // A service switch must never reload a live document or discard draft credentials.
+  if (embedded && state.connected && running && !state.busy && !modelJobRunning() && !updateRunning() &&
+      !state.saving && !state.settingsDirty && !state.updatingFeedback && !interestDraft.size &&
+      !state.removeKey && !$('#api-key').value && !github.busy && !github.remove && !$('#github-token').value) {
+    if (newer(state.installedVersion, running) || newer(version, running)) {
+      text = '后台仍在运行 v' + running + '。请稍后右键左侧「工具雷达」，选择「刷新」。';
+    } else if (newer(running, version)) {
+      text = '发现新版本 v' + running + '，请右键左侧「工具雷达」，选择「刷新」即可生效。';
+    }
+  }
+  displayMessage('#upgrade-notice', text);
+}
 function renderVersionUpdate() {
   const enabled = $('#auto-update').checked;
   $('#auto-update-label').textContent = updateSetup === 'pending' ? '配置中' : enabled ? '开启' : '关闭';
-  const latest = releaseInfo?.version;
-  const v = typeof latest === 'string' && /^\d+\.\d+\.\d+$/.test(latest) ? ' v' + latest : '';
+  const latest = releaseVersion(releaseInfo?.version);
+  const v = latest ? ' v' + latest : '';
   const messages = {
     checking:'正在检查新版本…', current:'已是最新版本', ahead:'本机版本高于公开正式版' + v,
-    installed:'已安装' + v + '，重新打开工具雷达后生效',
+    installed:latest && latest === version && latest === state.serviceVersion ? '已更新到' + v : '已安装' + v,
     manual:'发现新版' + v + '，请从原安装来源手动更新',
     busy:'发现新版' + v + '，本轮任务繁忙，下一周期重试',
     changed:'本地文件有变动，已保留。请确认后手动更新至' + v,
@@ -2171,8 +2179,9 @@ function renderSettings(keepForm = false) {
   updateModelFields();
   renderNextMode();
   renderVersionUpdate();
-  $('#brand-version').textContent = 'v' + state.version;
-  $('#version').textContent = '工具雷达 ' + state.version;
+  // This is the UI build the host actually loaded, not the server answering the latest poll.
+  $('#brand-version').textContent = 'v' + version;
+  $('#version').textContent = '工具雷达 ' + version;
   renderSaveStatus();
   updateControls();
 }
@@ -2248,7 +2257,8 @@ function acceptSnapshot(data, readRevision = interestRevision) {
 
   displayMessage('#data-warnings', [...new Set(warnings)].join(' '));
   if (!github.busy) acceptGithub(data);
-  state.version = data.version || version;
+  state.serviceVersion = releaseVersion(data.version);
+  state.installedVersion = releaseVersion(data.scheduler?.active_version);
   // Avoid replacing hundreds of list rows on an unchanged background read.
   const installedChanged = acceptInstalled(data.installed || {items:[],error:true});
   const changed = !lastRead || dismissedChanged || previousMinimum !== state.settings.min_stars || JSON.stringify(reports) !== JSON.stringify(state.reports);

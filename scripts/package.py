@@ -18,7 +18,7 @@ PLUGIN = f'plugins/{NAME}/'
 ZIP = NAME + '-Windows.zip'
 CHECKSUM = 'SHA256SUMS.txt'
 FILES = [
-    '.agents/plugins/marketplace.json', 'README.md', 'README.en.md', 'CHANGELOG.md',
+    '.agents/plugins/marketplace.json', 'README.md', 'README.en.md', 'CHANGELOG.md', 'LICENSE',
     'DEVELOPMENT.md', 'docs/USAGE.md', 'docs/images/radar.png',
     'install.ps1', 'update.ps1', 'uninstall.ps1', 'check.ps1',
     'install.cmd', 'update.cmd', 'uninstall.cmd', 'check.cmd',

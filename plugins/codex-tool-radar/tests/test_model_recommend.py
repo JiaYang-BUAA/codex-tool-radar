@@ -84,31 +84,32 @@ class ModelTests(unittest.TestCase):
     @patch('radar.model_recommend.scan',return_value={'items':[]})
     @patch('radar.model_recommend.recent_work',return_value={})
     def test_same_ranking_pass_produces_bounded_grounded_detail_fields(self,*_):
-        start = '①准备一页公开 PDF\n②提取表格\n③核对表头、单位和空值'
         selected = dict(candidate_id='demo/pdf',project_description='提取 PDF 表格。',use_case='将表格转成结构化数据。',
                         reason='省去逐列复制操作。',existing_tools_comparison='保留人工抽检。',
-                        quick_start=start,requirements='',limitations='扫描件仍需验证。')
+                        requirements='',limitations='扫描件仍需验证。')
         def model(home,prompt,schema,model_id,effort,*,usage):
             if 'needs' in schema['properties']:
                 return {'needs':[dict(query='pdf table extraction',pain_point='重复提取表格')]}
             item = schema['properties']['selected']['items']
             self.assertEqual(set(item['required']),set(selected))
             self.assertFalse(item['additionalProperties'])
-            for key in ('quick_start','requirements','limitations'):
+            self.assertNotIn('quick_start', prompt)
+            self.assertNotIn('quick_start', item['properties'])
+            for key in ('requirements','limitations'):
                 self.assertEqual(item['properties'][key],{'type':'string'})
                 self.assertIn(key,prompt)
-            return {'selected':[selected],'omitted':[],'summary':'已核实项目说明。'}
+            return {'selected':[dict(selected,quick_start='旧版试用文字')],'omitted':[],'summary':'已核实项目说明。'}
         with tempfile.TemporaryDirectory() as tmp, patch('radar.model_recommend._run_model',side_effect=model) as run:
             row = recommend_with_codex(Path(tmp),limit=1)['candidates'][0]
             self.assertEqual(run.call_count,2)
-            self.assertEqual(row['quick_start'],start)
+            self.assertNotIn('quick_start',row)
             self.assertEqual(row['limitations'],selected['limitations'])
             self.assertNotIn('requirements',row)
             self.assertNotIn('readme_excerpt',row)
             selected.update(requirements='https://unsafe.test/private',limitations='x'*400,
-                            reason='private@example.test',quick_start='')
+                            reason='private@example.test')
             row = recommend_with_codex(Path(tmp),limit=1)['candidates'][0]
-            self.assertEqual(row['quick_start'],'')
+            self.assertNotIn('quick_start',row)
             self.assertNotIn('unsafe.test',row['requirements'])
             self.assertNotIn('private@example.test',row['reason'])
             self.assertLessEqual(len(row['limitations']),300)

@@ -23,8 +23,10 @@ def smoke():
         original = root/'下载 & 解压 [1]'
         env = {k:v for k,v in os.environ.items() if k.upper() in
                ('OS','SYSTEMROOT','WINDIR','TEMP','TMP','COMSPEC','PATHEXT','APPDATA','LOCALAPPDATA','USERPROFILE')}
+        # An all-users Python launcher may live in the Windows directory on
+        # hosted runners. Test the missing-interpreter path without that fallback.
         env.update(CODEX_HOME=str(home), CODEX_APP_RUNTIME_CLI_PATH=str(executable),
-                   TOOL_RADAR_NO_PAUSE='1', PATH=os.pathsep.join(map(str,[system, windows])))
+                   TOOL_RADAR_NO_PAUSE='1', PATH=str(root))
         with ZipFile(ROOT/'out'/(NAME+'-Windows.zip')) as archive:
             archive.extractall(original)
         package = original/NAME
@@ -37,6 +39,7 @@ def smoke():
             if (result.returncode == 0) != good:
                 raise RuntimeError(f'{action}: {result.returncode} {result.stdout} {result.stderr}')
             print(f'  {action}:', 'OK' if good else 'expected refusal')
+            return result
 
         def listing():
             report = command([executable, 'plugin', 'list', '--marketplace', MARKET, '--json'],
@@ -44,16 +47,17 @@ def smoke():
             assert report.returncode == 0
             return json.loads(report.stdout)['installed']
 
-        run('install', good=False)
+        missing = run('install', good=False)
+        assert 'Python 3.11+ is required' in missing.stdout, (missing.stdout, missing.stderr)
         assert not home.exists()
         # Hide Git, npm, pwsh and other interpreters. Only the chosen Python is on PATH.
-        env['PATH'] += os.pathsep + str(Path(sys.executable).parent)
+        env['PATH'] = str(Path(sys.executable).parent)
         run('install')
         active, = listing()
         assert active['enabled'] and active['version'] == version
         folder = home/'plugins/cache'/MARKET/NAME/version
         config = json.loads((folder/'.mcp.json').read_bytes())['mcpServers']['tool-radar']
-        assert Path(config['command']).is_absolute()
+        assert Path(config['command']).resolve() == Path(sys.executable).resolve()
         assert not (folder/'ui/node_modules').exists()
         # The download directory can disappear without breaking the managed source or cache.
         assert original.resolve().parent == root.resolve()

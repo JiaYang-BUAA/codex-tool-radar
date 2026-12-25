@@ -133,8 +133,29 @@ class Features(unittest.TestCase):
         self.assertIn('已升级',self.server.snapshot()['scheduler']['error'])
         self.assertNotEqual(scheduler.load_settings(self.home)['min_stars'],50)
 
+    @patch('radar.scheduler.installed_market',return_value='jiayang-tool-radar')
+    def test_retired_service_cannot_start_or_overwrite_last_report(self, market):
+        atomic_json(self.state/'schedule-info.json', dict(market='jiayang-tool-radar',active_version='70.1.0'))
+        with self.assertRaises(scheduler.BusyError):
+            scheduler.run_action(self.home,self.root,'recommend',runner=lambda *_: self.fail('retired launch'))
+        self.assertFalse((self.state/'schedule-runs.json').exists())
+
+    def test_check_deferred_while_busy_retries_next_tick(self):
+        self.save(auto_update=True)
+        with patch.object(releases,'latest',return_value=dict(version='60.1.0')), \
+             patch.object(upd,'_upgrade',return_value='manual') as download:
+            with scheduler.process_lock(self.state/'run.lock'):
+                self.assertEqual(upd.check_due(self.home,self.root,self.clock),'busy')
+                download.assert_not_called()
+            self.assertIsNone(upd.check_due(self.home,self.root,self.clock+timedelta(minutes=1)))
+            self.assertEqual(upd.check_due(self.home,self.root,self.clock+timedelta(minutes=15)),'manual')
+            download.assert_called_once()
+
     def test_empty_page_is_a_failed_probe(self):
-        replies = [{'serverInfo':{'version':'11.0.1'}},{'contents':[]},{'structuredContent':{'version':'11.0.1'}}]
+        stable='ui://tool-radar/app.html'
+        tools=[{'name':'radar_open','_meta':{'ui':{'resourceUri':stable}}}]
+        replies = [{'serverInfo':{'version':'11.0.1'}},{'tools':tools},{'resources':[{'uri':stable}]},
+                   {'contents':[]},{'contents':[]},{'structuredContent':{'version':'11.0.1'}}]
         payload = '\n'.join(json.dumps(dict(result=row)) for row in replies)
         with patch.object(upd,'_command',return_value=payload), self.assertRaises(RuntimeError):
             upd._probe(self.root,'11.0.1')
@@ -183,7 +204,7 @@ class Features(unittest.TestCase):
         folder = source/'plugins'/releases.NAME
         folder.mkdir(parents=True)
         (source/'.managed-by-tool-radar').write_bytes(upd.MARKETS[0].encode())
-        original = {k:b'initial' for k in releases.REQUIRED}
+        original = {k:b'initial' for k in upd.RUNTIME}
         original['.mcp.json'] = json.dumps({'mcpServers':{'tool-radar':{'command':'pinned'}}}).encode()
         for base in (self.root,folder):
             for name,data in original.items():
@@ -212,13 +233,28 @@ class Features(unittest.TestCase):
             activate.side_effect=[IndexError('empty page'),None]
             self.assertEqual(upd._upgrade(self.home,self.root,release),'rollback')
             self.assertEqual((folder/'radar/server.py').read_bytes(),b'initial')
+            rollback=json.loads((self.state/upd.LIVE).read_bytes())
+            self.assertEqual(rollback['rollback_from'],release['version'])
+            self.assertEqual(rollback['version'],upd.__version__)
             self.assertEqual(activate.call_args.args[-1],upd.__version__)
             with upd.ZipFile(self.state/'self-update-previous.zip') as backup:
                 self.assertIsNone(backup.testzip())
                 self.assertEqual(backup.read('plugins/codex-tool-radar/radar/server.py'),b'initial')
             activate.side_effect=None
+            def fail_commit(path,value,**kwargs):
+                if path.name == upd.LIVE and not value.get('rollback_from'):
+                    raise OSError('handoff unavailable')
+                return atomic_json(path,value,**kwargs)
+            with patch.object(upd,'atomic_json',side_effect=fail_commit):
+                self.assertEqual(upd._upgrade(self.home,self.root,release),'rollback')
+                self.assertEqual(json.loads((source/upd.RECEIPT).read_bytes()),upd._fingerprints(original))
+                self.assertEqual((folder/'radar/server.py').read_bytes(),b'initial')
+                self.assertEqual(json.loads((self.state/upd.LIVE).read_bytes()),rollback)
             self.assertEqual(upd._upgrade(self.home,self.root,release),'installed')
             self.assertEqual((folder/'radar/server.py').read_bytes(),b'new release')
+            live=json.loads((self.state/upd.LIVE).read_bytes())
+            self.assertEqual(live['version'],release['version'])
+            self.assertEqual(live['sha256'],upd._bundle_hash(upd._fingerprints(files)))
             self.assertEqual(json.loads((source/upd.RECEIPT).read_bytes()),upd._fingerprints(files))
 
     def test_history_global_sort_with_paging_filter_and_unknowns(self):

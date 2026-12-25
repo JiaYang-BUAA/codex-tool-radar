@@ -9,21 +9,17 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
-from . import __version__ as VERSION
+from . import __version__ as VERSION, releases
 from .model_config import API_EFFORTS, EFFORTS, PLANNING_FIELDS, PROVIDERS, ModelError, api_models, codex_catalog, key_status
 from . import batches, diagnostics, interests, rec_history, retry, usage
 from .installed import InventoryCache, current_updates
 from .key_store import Exchange, github_token_path, save_github_token
 from .scheduler import process_lock, ACTIONS, BusyError, load_settings, read_json, run_action, save_settings
 
-LEGACY_URIS = ('ui://tool-radar/app.html', 'ui://tool-radar/0.4.1/app.html',
-               'ui://tool-radar/0.5.0/app.html', 'ui://tool-radar/0.5.1/app.html',
-               'ui://tool-radar/0.5.2/app.html', 'ui://tool-radar/0.5.3/app.html',
-               'ui://tool-radar/0.6.0/app.html', 'ui://tool-radar/0.6.1/app.html',
-               'ui://tool-radar/0.6.2/app.html', 'ui://tool-radar/0.7.0/app.html', 'ui://tool-radar/0.7.1/app.html', 'ui://tool-radar/0.7.2/app.html', 'ui://tool-radar/0.8.0/app.html', 'ui://tool-radar/0.8.1/app.html', 'ui://tool-radar/0.8.2/app.html', 'ui://tool-radar/0.8.3/app.html')
-LEGACY_URIS += ('ui://tool-radar/0.9.0/app.html', 'ui://tool-radar/0.9.1/app.html', 'ui://tool-radar/0.9.2/app.html', 'ui://tool-radar/0.9.3/app.html', 'ui://tool-radar/0.9.4/app.html', 'ui://tool-radar/0.9.5/app.html', 'ui://tool-radar/0.9.6/app.html')
-LEGACY_URIS += ('ui://tool-radar/0.9.7/app.html', 'ui://tool-radar/0.10.0/app.html', 'ui://tool-radar/0.10.1/app.html', 'ui://tool-radar/0.10.2/app.html', 'ui://tool-radar/0.10.3/app.html', 'ui://tool-radar/0.11.0/app.html', 'ui://tool-radar/0.11.1/app.html', 'ui://tool-radar/0.11.2/app.html', 'ui://tool-radar/0.12.0/app.html', 'ui://tool-radar/0.12.1/app.html', 'ui://tool-radar/0.12.2/app.html', 'ui://tool-radar/0.12.3/app.html', 'ui://tool-radar/0.12.4/app.html', 'ui://tool-radar/0.12.5/app.html', 'ui://tool-radar/0.13.0/app.html', 'ui://tool-radar/0.13.1/app.html', 'ui://tool-radar/0.14.0/app.html')
-URI = f'ui://tool-radar/{VERSION}/app.html'
+# The host may keep old tool metadata across a live plugin update. Versioned
+# aliases are names only, never interpreted as filesystem paths.
+URI = 'ui://tool-radar/app.html'
+VERSIONED_URI = re.compile(r'ui://tool-radar/' + releases.VERSION + r'/app\.html')
 MIME = 'text/html;profile=mcp-app'
 PANEL_LOG_LIMIT = 1024
 REPORT_NAMES = {'diagnose': '效率诊断', 'context': '使用统计', 'inventory': '本地工具', 'discover': '搜索',
@@ -116,21 +112,12 @@ def panel_report(action, report, installed=None):
         card_fields = ('full_name', 'html_url', 'project_name', 'project_url', 'project_description',
                        'skill_name', 'skill_url', 'skill_description', 'description', 'stargazers_count',
                        'is_collection', 'collection_repository', 'reason', 'use_case',
-                       'existing_tools_comparison', 'quick_start', 'requirements', 'limitations',
+                       'existing_tools_comparison', 'requirements', 'limitations',
                        'discovery_channels', 'ranking_fallback')
         result[key] = [{k:row[k] for k in card_fields if k in row} for row in rows
                        if installed is None or not installed.matches(row)]
         if rows and not result[key]:
             result['all_installed'] = True
-        # Old reports stay untouched. Offer a local trial only for final cards, never previews.
-        stats = report.get('search_stats')
-        if result[key] and not (isinstance(stats,dict) and stats.get('ranking_fallback')):
-            from .recommend import trial_suggestion
-            for card in result[key]:
-                if 'quick_start' not in card and not card.get('ranking_fallback'):
-                    trial = trial_suggestion(card, include_scenario=report.get('recommendation_mode')!='rules')
-                    if trial:
-                        card['quick_start'] = trial
         if isinstance(report.get('errors'), list):
             result['errors'] = [{'code': e.get('code')} for e in report['errors'] if isinstance(e, dict)]
         log = report.get('discovery_log')
@@ -334,7 +321,7 @@ class RadarServer:
         schedule_info['self_update'] = update_summary(directory)
         from .scheduler import needs_update_setup, stale_service
         if stale_service(self.home,self.root,schedule_info):
-            schedule_info['error'] = '工具雷达已升级，请重新打开后再修改设置。'
+            schedule_info['error'] = '工具雷达已升级，后台切换完成后即可修改设置。'
         elif needs_update_setup(self.home, self.root, settings, schedule_info):
             schedule_info['setup_updates'] = True
         try:
@@ -503,7 +490,7 @@ class RadarServer:
             return {'resources': [{'uri': URI, 'name': 'tool-radar', 'title': '工具雷达', 'mimeType': MIME}]} if method == 'resources/list' else {'resourceTemplates': []}
         if method == 'resources/read':
             uri = params.get('uri')
-            if uri != URI and uri not in LEGACY_URIS:
+            if uri != URI and (not isinstance(uri, str) or not VERSIONED_URI.fullmatch(uri)):
                 raise ValueError('Unknown resource')
             # A host may request the same resource after retiring the old version directory.
             if self._dashboard is None:
@@ -646,10 +633,10 @@ class RadarServer:
             self.executor.shutdown(wait=True, cancel_futures=True)
 
 
-def main():
+def main(factory=RadarServer):
     if hasattr(sys.stdin, 'reconfigure'): sys.stdin.reconfigure(encoding='utf-8')
     if hasattr(sys.stdout, 'reconfigure'): sys.stdout.reconfigure(encoding='utf-8')
-    server = RadarServer()
+    server = factory()
     try:
         for line in sys.stdin:
             try:

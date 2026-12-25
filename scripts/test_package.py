@@ -53,6 +53,21 @@ class ReleaseTests(unittest.TestCase):
         if os.name == 'nt':
             package.verify_runtime.probe(source / package.PLUGIN, version, portable=True)
 
+    def test_license_and_notices_preserve_the_runtime_layout(self):
+        package.package(self.root)
+        with ZipFile(self.archive) as bundle:
+            prefix = package.NAME + '/'
+            for name in ('LICENSE', package.PLUGIN + 'THIRD_PARTY_NOTICES.txt'):
+                expected = (package.ROOT / name).read_bytes()
+                self.assertTrue(expected.strip())
+                self.assertEqual(bundle.read(prefix + name), expected)
+            runtime = prefix + package.PLUGIN
+            self.assertEqual({item.removeprefix(runtime) for item in bundle.namelist()
+                              if item.startswith(runtime)}, set(package.verify_runtime.RUNTIME_FILES))
+        (self.root / 'LICENSE').unlink()
+        with self.assertRaisesRegex(ValueError, 'LICENSE'):
+            package.package(self.root)
+
     def test_unknown_or_missing_module(self):
         future = self.plugin / 'radar/new_feature.py'
         future.touch()

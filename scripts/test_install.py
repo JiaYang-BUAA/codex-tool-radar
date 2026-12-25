@@ -1,8 +1,10 @@
 """Guard rails for installer state transitions. No real Codex profile or network."""
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 import os
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -11,6 +13,40 @@ if __package__:
     from . import verify_runtime as installer
 else:
     import verify_runtime as installer
+
+
+class SidebarProbeTests(unittest.TestCase):
+    def check(self, version, *, advertised=None, stale_alias=False, missing_alias=False):
+        def respond(args, *, input, **kwargs):
+            calls = [json.loads(line) for line in input.splitlines()]
+            self.uris = [c['params']['uri'] for c in calls if c['method'] == 'resources/read']
+            html = f'<span id="version">工具雷达 {version}</span><nav data-tab="workspace"><i data-tab="settings">'
+            responses = [
+                {'serverInfo': {'version': version}},
+                {'tools': [{'name': 'radar_open', '_meta': {'ui': {'resourceUri': advertised or self.uris[0]}}}]},
+                *({'contents': [{'uri': uri, 'text': html}]} for uri in self.uris),
+                {'structuredContent': {'version': version, 'settings': {}}},
+            ]
+            if stale_alias:
+                responses[-2]['contents'][0]['text'] += 'stale'
+            if missing_alias:
+                del responses[-2]
+            return CompletedProcess(args, 0, '\n'.join(json.dumps({'result': v}) for v in responses))
+
+        with patch.object(installer, 'command', side_effect=respond):
+            installer.probe(installer.ROOT/'plugins'/installer.NAME, version, portable=True)
+
+    def test_legacy_install_and_hot_entrypoints(self):
+        self.check('1.0.0')
+        self.assertEqual(self.uris, ['ui://tool-radar/1.0.0/app.html'])
+        self.check('1.0.1')
+        self.assertEqual(self.uris, ['ui://tool-radar/app.html', 'ui://tool-radar/1.0.1/app.html'])
+
+    def test_hot_entrypoint_requires_both_matching_pages(self):
+        for options in ({'stale_alias': True}, {'missing_alias': True},
+                        {'advertised': 'ui://tool-radar/1.0.1/app.html'}):
+            with self.subTest(options=options), self.assertRaises(installer.InstallError):
+                self.check('1.0.1', **options)
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows installation manager')

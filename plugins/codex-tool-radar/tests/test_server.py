@@ -231,10 +231,10 @@ class ServerTests(unittest.TestCase):
         panel = self.call('tools/call',{'name':'radar_snapshot','arguments':{}})['result']['structuredContent']
         cards = panel['reports']['recommend']['candidates']
         self.assertEqual(job['result']['candidates'],cards)
-        self.assertEqual(cards[0],dict(detailed,times_recommended=1))
-        self.assertIn('尺寸',cards[1]['quick_start'])
-        self.assertNotIn('quick_start',cards[2])
-        self.assertFalse(cards[3]['quick_start'])
+        expected = dict(detailed,times_recommended=1)
+        expected.pop('quick_start')
+        self.assertEqual(cards[0],expected)
+        self.assertTrue(all('quick_start' not in card for card in cards))
         self.assertNotIn('private-excerpt',json.dumps(panel))
         raw = json.loads((self.server.report_dir/'recommend.json').read_text(encoding='utf-8'))
         self.assertEqual(raw['candidates'],report['candidates'])

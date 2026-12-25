@@ -1,5 +1,11 @@
 # 工具雷达 · Codex Tool Radar
 
+[![最新正式版](https://img.shields.io/github/v/release/JiaYang-BUAA/codex-tool-radar)](https://github.com/JiaYang-BUAA/codex-tool-radar/releases/latest)
+[![Windows CI](https://github.com/JiaYang-BUAA/codex-tool-radar/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/JiaYang-BUAA/codex-tool-radar/actions/workflows/ci.yml)
+[![Windows](https://img.shields.io/badge/platform-Windows-0078D4)](https://github.com/JiaYang-BUAA/codex-tool-radar/releases/latest/download/codex-tool-radar-Windows.zip)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)](https://www.python.org/downloads/windows/)
+[![MIT](https://img.shields.io/badge/license-MIT-2EA44F)](LICENSE)
+
 [English](README.en.md) · [下载 Windows 安装包](https://github.com/JiaYang-BUAA/codex-tool-radar/releases/latest/download/codex-tool-radar-Windows.zip) · [版本记录](CHANGELOG.md) · [反馈问题](https://github.com/JiaYang-BUAA/codex-tool-radar/issues)
 
 根据你最近在 Codex 里做的工作，寻找能省下时间的 GitHub 项目。在侧边栏查看项目用途和适用场景，勾选感兴趣的项目就能复制安装提示词。打开「已安装」即可查找本机工具、检查更新和复制更新提示词。
@@ -58,7 +64,7 @@ codex plugin remove codex-tool-radar@jiayang-plugins
 1. 确认列表中 `codex-tool-radar` 的 `enabled` 为 `true`。在桌面端新开本地会话，从左侧应用栏「更多」找到工具雷达并固定。
 2. 在「工作台」直接修改分析天数、推荐数量上限、模型、思考强度和最低 Star 数。默认参考近 7 天工作，最多推荐 8 项。修改会自动保存，点击「生成推荐」才会发起新一轮手动推荐。
 3. 在「设置」选择额度来源、配置密钥和定时检查周期。新用户默认使用「智能」重复推荐策略，优先展示新项目。旧版已选的「不限制」等策略会保留。
-4. 点击「查看详情」了解推荐理由、与现有工具的差异、试用步骤、接入条件和使用限制。展开时不调用模型。有剩余候选时，6 小时内可点「换一批」。它会联网核实项目，省去新一轮 GitHub 搜索，AI 模式可能再调用一次筛选模型并计费。[了解复用条件](docs/USAGE.md#换一批与候选预览)
+4. 点击「查看详情」了解推荐理由、与现有工具的差异、接入条件和使用限制。展开时不调用模型。有剩余候选时，6 小时内可点「换一批」。它会联网核实项目，省去新一轮 GitHub 搜索，AI 模式可能再调用一次筛选模型并计费。[了解复用条件](docs/USAGE.md#换一批与候选预览)
 5. 在「效率诊断」手动生成近期工作改进建议。开启 AI 会沿用工作台主模型、思考强度和额度来源，每次最多提交一次分析。关闭 AI 后使用本地规则。安装后跨会话频繁使用的工具，会提高相关方向与互补工具的推荐优先级。
 6. 勾选项目并复制安装提示词，核对项目来源和权限后再发送给 Codex。复制操作不会启动安装。
 7. 打开「推荐历史」，可按最近推荐时间、推荐次数或 Star 数排序。排序对全部匹配记录生效，箭头可切换方向。已识别的项目会显示「已安装」。
@@ -66,9 +72,9 @@ codex plugin remove codex-tool-radar@jiayang-plugins
 
 ## 更新与卸载
 
-Windows 新用户首次打开时默认启用「设置 → 工具雷达自动更新」。已有用户沿用原选择，关闭后会保留关闭状态。开启后每 24 小时检查本仓库最新正式版，受管安装会在通过校验后自动升级雷达本身。其他来源仅提示，不切换安装方式。详见[自动更新范围](docs/USAGE.md#工具雷达自动更新)。
+Windows 新用户首次打开时默认启用「设置 → 工具雷达自动更新」。已有用户沿用原选择，关闭后会保留关闭状态。开启后每 24 小时检查本仓库最新正式版，受管安装会在通过校验后自动升级雷达本身。其他来源仅提示，不切换安装方式。支持热更新的版本可在空闲时切换服务，已打开的旧页面会提示右键左侧「工具雷达」，选择「刷新」。详见[自动更新范围](docs/USAGE.md#工具雷达自动更新)。
 
-升级到 1.0.0 时，若当前版本早于 0.14.0，旧版可能因运行文件清单变化而只提示更新。请按下表使用新版安装包里的更新脚本或原插件源升级。
+从 1.0.0 首次过渡时，已运行的旧服务需由桌面端重新连接一次。若当前版本早于 0.14.0，旧版可能因运行文件清单变化而只提示更新。请按下表使用新版安装包里的更新脚本或原插件源升级。
 
 如已启用[定时检查](plugins/codex-tool-radar/docs/SCHEDULING.md)，先关闭两个检查周期和「工具雷达自动更新」，等自动保存完成，再手动更新或卸载。更新成功后可按需恢复周期。
 
@@ -83,3 +89,7 @@ Windows 新用户首次打开时默认启用「设置 → 工具雷达自动更�
 [详细功能](plugins/codex-tool-radar/README.md) · [隐私与排查](docs/USAGE.md) · [构建与测试](DEVELOPMENT.md) · [第三方声明](plugins/codex-tool-radar/THIRD_PARTY_NOTICES.txt)
 
 社区独立维护，与 OpenAI 无隶属关系。
+
+## 许可证
+
+工具雷达自有代码采用 [MIT 许可证](LICENSE)。随包分发的第三方代码沿用[各自的许可证](plugins/codex-tool-radar/THIRD_PARTY_NOTICES.txt)。
