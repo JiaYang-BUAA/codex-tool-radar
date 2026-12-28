@@ -12,6 +12,7 @@ import threading
 from . import __version__ as VERSION, releases
 from .model_config import API_EFFORTS, EFFORTS, PLANNING_FIELDS, PROVIDERS, ModelError, api_models, codex_catalog, key_status
 from . import batches, diagnostics, interests, rec_history, retry, usage
+from .github import brief, is_noise
 from .installed import InventoryCache, current_updates
 from .key_store import Exchange, github_token_path, save_github_token
 from .scheduler import process_lock, ACTIONS, BusyError, load_settings, read_json, run_action, save_settings
@@ -60,6 +61,32 @@ def panel_quota(quota):
                 if type(value) is int and 0 <= value <= 253402300799:
                     view[resource][name] = value
     return view
+
+
+def _failed_preview(directory, run, installed, dismissed):
+    """A failed attempt can only supply a read-only preview, never the main cards."""
+    if not (isinstance(run, dict) and run.get('status') == 'partial' and run.get('ranking_preview') is True
+            and retry.valid_id(run.get('run_id'))):
+        return None
+    try:
+        preview = read_json(directory/'ranking-preview.json', None, max_bytes=20_000_000)
+        if not isinstance(preview, dict) or preview.get('preview_id') != run['run_id']:
+            return None
+        stats = preview.get('search_stats')
+        if not isinstance(stats, dict) or stats.get('ranking_fallback') is not True:
+            return None
+        # Versions through 1.0.9 put the raw preview in candidates.
+        rows = preview.get('preview_candidates', preview.get('candidates'))
+        if not isinstance(rows, list):
+            return None
+        safe = [row for row in retry.preview_rows(rows, limit=30)
+                if row['full_name'].lower() not in dismissed and (installed is None or not installed.matches(row))]
+        evaluated, verified = stats.get('evaluated', 0), stats.get('verified', len(rows))
+        if not (type(evaluated) is int and type(verified) is int and 0 <= evaluated <= verified <= 60):
+            return None
+        return dict(candidates=safe, total=len(safe), evaluated=evaluated, verified=verified)
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
 def panel_report(action, report, installed=None):
@@ -114,9 +141,15 @@ def panel_report(action, report, installed=None):
                        'is_collection', 'collection_repository', 'reason', 'use_case',
                        'existing_tools_comparison', 'requirements', 'limitations',
                        'discovery_channels', 'ranking_fallback')
-        result[key] = [{k:row[k] for k in card_fields if k in row} for row in rows
-                       if installed is None or not installed.matches(row)]
-        if rows and not result[key]:
+        descriptions = ('description','skill_description','project_description')
+        result[key] = []
+        visible = [row for row in rows if installed is None or not installed.matches(row)]
+        for row in visible:
+            if row.get('ranking_fallback') or any(is_noise(row.get(k)) for k in descriptions):
+                continue
+            result[key].append({k:brief(row[k]) if k in descriptions else row[k]
+                                for k in card_fields if k in row})
+        if rows and not visible:
             result['all_installed'] = True
         if isinstance(report.get('errors'), list):
             result['errors'] = [{'code': e.get('code')} for e in report['errors'] if isinstance(e, dict)]
@@ -150,6 +183,7 @@ def tools():
                     {**{key: {'type': 'integer', 'enum': [0, 6, 12, 24, 72, 168]}
                         for key in ('recommend_hours', 'updates_hours')},
                      'auto_update': {'type':'boolean'},
+                     'notify_recommendations': {'type':'boolean'},
                      'use_codex_model': {'type': 'boolean', 'description': '使用所选模型生成推荐和手动效率诊断。'},
                      'model_provider': {'type': 'string', 'enum': list(PROVIDERS)},
                      'reasoning_effort': {'type': 'string', 'enum': list(EFFORTS)},
@@ -200,7 +234,10 @@ def tools():
     sync['annotations']['readOnlyHint'] = False
     pause = tool('radar_pause_updates', '暂停本轮检查更新', {'job_id':{'type':'string','pattern':'^[0-9a-f]{32}$'}}, ['job_id'])
     pause['annotations']['readOnlyHint'] = False
-    return [opening, tool('radar_snapshot', '读取工具雷达上次结果'), settings,
+    seen = tool('radar_recommendation_seen', '确认工作台已显示本次推荐结果', {
+        'run_id': {'type':'string','pattern':'^[0-9a-f]{32}$'}}, ['run_id'])
+    seen['annotations']['readOnlyHint'] = False
+    return [opening, tool('radar_snapshot', '读取工具雷达上次结果'), settings, seen,
             tool('radar_installed', '读取已安装的工具', {'refresh': {'type':'boolean'}}),
             tool('radar_run', '运行工具雷达检查，生成推荐和效率诊断可能消耗所选模型额度',
                  {'action': {'type': 'string', 'enum': list(ACTIONS)},
@@ -302,18 +339,6 @@ class RadarServer:
             runs = {}
             warnings.append('上次运行记录损坏，下次手动检查时将重建。')
         run = runs.get('recommend')
-        if (isinstance(run, dict) and run.get('status') == 'partial' and run.get('ranking_preview') is True
-                and retry.valid_id(run.get('run_id'))):
-            # A fallback is scoped to exactly one attempt. Keep the successful report intact.
-            try:
-                preview = read_json(self.report_dir/'ranking-preview.json', None, max_bytes=20_000_000)
-                if (isinstance(preview, dict) and preview.get('preview_id') == run['run_id']
-                        and isinstance(preview.get('search_stats'), dict)
-                        and preview['search_stats'].get('ranking_fallback') is True
-                        and isinstance(preview.get('candidates'), list) and preview['candidates']):
-                    reports['recommend'] = panel_report('recommend', preview, installed)
-            except (OSError, ValueError, RecursionError):
-                pass
         failures = diagnostics.public(runs)
         runs.pop(diagnostics.KEY, None)
         schedule_info['last_runs'] = runs
@@ -340,10 +365,11 @@ class RadarServer:
         diagnosis = run_status(directory, runs.get('diagnose'))
         coverage = current_updates(reports.get('updates'),inventory['items']) if installed is not None else {}
         return {'batch': batches.info(directory,settings,round_id),
+                'ranking_preview':_failed_preview(self.report_dir,run,installed,dismissed),
                 'update_coverage':coverage, 'update_progress':self._update_progress(runs.get('updates')),
                 'installed': inventory, 'reports': reports, 'settings': settings, 'scheduler': schedule_info, 'interests': topics,
                 'recommendation_run': self._status(directory, runs.get('recommend'), settings),
-                'recommendation_failures': failures,
+                'recommendation_failures': failures, 'notification_supported': os.name == 'nt',
                 'diagnosis_run':diagnosis,
                 'usage_runs':usage.history(directory, warnings, active=runs.get('recommend'), diagnosis=diagnosis),
                 'dismissed_repos':dismissed,
@@ -357,6 +383,8 @@ class RadarServer:
         view = retry.status(directory, run, settings)
         if view and view.get('status') in ('failed', 'partial'):
             view.update(diagnostics.network(run))
+            if run.get('error_code') in ('api_timeout','api_network'):
+                view['error'] = diagnostics.message(run)
         return view
 
     def recommendation_status(self, ident=None):
@@ -427,6 +455,13 @@ class RadarServer:
                                 run_id=ident, resume_id=resume_id, next_batch=next_batch)
             if action in ('updates', 'recommend', 'inventory'):
                 self.installed.read(refresh=True)
+            if action == 'recommend' and result.get('search_stats',{}).get('ranking_fallback'):
+                # Never briefly render fallback cards between the final poll and snapshot.
+                status = self.recommendation_status(ident)
+                with self.lock:
+                    self.jobs[ident].update(status if status and status.get('status') == 'partial'
+                                            else {'status':'partial'}, completed_at=stamp())
+                return
             panel = panel_report(action, result)
             if action == 'recommend':
                 directory = self.report_dir.parent
@@ -574,7 +609,12 @@ class RadarServer:
                 synced = save_settings(self.home, self.root, 0, 0, _sync_updates=True)
                 result = {'auto_update':synced['settings']['auto_update'],
                           'registered':synced['scheduler'].get('registered') is True}
+            elif name == 'radar_recommendation_seen':
+                from .scheduler import acknowledge_recommendation
+                result = {'seen': acknowledge_recommendation(self.report_dir.parent, args['run_id'])}
             elif name == 'radar_settings':
+                if 'notify_recommendations' in args and type(args['notify_recommendations']) is not bool:
+                    raise ValueError('Invalid notification preference')
                 if 'auto_update' in args and type(args['auto_update']) is not bool:
                     raise ValueError('Invalid version update switch')
                 if 'use_codex_model' in args and type(args['use_codex_model']) is not bool:

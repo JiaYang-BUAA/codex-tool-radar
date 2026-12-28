@@ -95,10 +95,15 @@ def main(argv=None):
                     if not attempt.previous or attempt.previous['stage'] == 'search':
                         attempt.batch = batches.load(state_dir,settings)
                 if attempt and attempt.previous and attempt.previous['stage'] == 'saving':
+                    from .model_recommend import clean_selections
                     result = attempt.previous['result']
                     active = effective(args.home, scan(args.home, identity_only=True)['items'], state_dir)
                     index = InstalledIndex(active)
-                    result['candidates'] = [r for r in result.get('candidates', []) if not index.matches(r)]
+                    clean = clean_selections(result.get('candidates', []), index)
+                    if result.get('candidates') and not clean:
+                        retry.clear(state_dir)
+                        raise ModelError('resume_filtered')
+                    result['candidates'] = clean
                 elif settings['use_codex_model']:
                     from .model_recommend import recommend_with_codex
                     result = recommend_with_codex(args.home, limit=count, settings=settings, state_dir=state_dir,

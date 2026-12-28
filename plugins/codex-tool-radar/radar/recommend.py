@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from .github import GitHub, GitHubError, metadata
+from .github import GitHub, GitHubError, brief, is_noise, metadata
 from .model_config import ModelError, validate_min_stars
 from .history import recent_work, weighted_titles
 from . import batches, rec_history, interests
@@ -30,7 +30,7 @@ USES = ['管理参考文献、整理论文资料', '组织仿真计算及后处�
 
 
 def _project_match(repo, readme, topic_index):
-    summary = ' '.join([repo.get('full_name') or '', repo.get('description') or _readme_description(readme), ' '.join(repo.get('topics') or [])]).lower()
+    summary = ' '.join([repo.get('full_name') or '', brief(repo.get('description'),300) or _readme_description(readme), ' '.join(repo.get('topics') or [])]).lower()
     words = TERMS[topic_index]
     matches = [w for w in words if re.search(r'(?<![a-z])'+re.escape(w)+r'(?![a-z])', summary)]
     if topic_index == 7:
@@ -47,8 +47,9 @@ def _readme_description(readme):
         line = line.strip()
         if len(line) < 50 or line.startswith(('#', '!', '[!', '<', '```', '|', '[[')):
             continue
-        line = re.sub(r'\[([^\]]+)\]\([^)]*\)', r'\1', line)
-        return line[:400]
+        line = re.sub(r'\[([^\]]+)\]\([^)]*\)', r'\1', line[:1600])
+        if summary := brief(line, 400):
+            return summary
     return ''
 TERMS = [
     ['research', 'paper', 'citation', 'literature', 'zotero', '论文', '文献'],
@@ -81,7 +82,7 @@ def skill_description(text):
     lines = match[1].strip().splitlines()
     if lines and lines[0].strip() in ('>', '|', '>-', '|-', '>+', '|+'):
         lines.pop(0)
-    return ' '.join(line.strip() for line in lines).strip(chr(34) + chr(39))
+    return brief(' '.join(line.strip() for line in lines).strip(chr(34) + chr(39)))
 
 
 def _skill_header(text):
@@ -132,7 +133,7 @@ def collection_skill(github, repo, query, index, tree=None):
         skill = _skill_header(text)
         if not skill:
             continue
-        desc = skill_description(text)[:1000]
+        desc = skill_description(text)
         evidence = (skill + ' ' + desc + ' ' + path.rpartition('/')[0]).lower()
         matches = sum(bool(re.search(r'(?<![a-z])'+re.escape(w)+r'(?![a-z])', evidence)) for w in words)
         if matches > score:
@@ -193,10 +194,12 @@ def recommend(home: Path, limit: int = 8, *, min_stars=0, work_days=7, repeat_da
             by_query[query] = (index,True)
             by_query[PROJECT_QUERIES[index]] = (index,False)
     active = {t['id'] for t in profile['topics']}
-    for item in queue[:pool_limit]:
+    for position, item in enumerate(queue[:pool_limit]):
         if time.monotonic() - started > network_budget:
             result['errors'].append({'code':'network_budget','error':'推荐检索达到时间预算，返回已核实候选。'})
             break
+        if position == 0 and attempt:
+            attempt.stage('search', activity='reading')
         repo = item['repo']
         name = repo['full_name']
         branch = repo.get('default_branch') or 'HEAD'
@@ -228,17 +231,20 @@ def recommend(home: Path, limit: int = 8, *, min_stars=0, work_days=7, repeat_da
                     readme_paths = [e['path'] for e in tree.get('tree', []) if e.get('type') == 'blob' and e.get('path', '').lower() in ('readme.md', 'readme.rst', 'readme', 'readme.zh-cn.md')]
                     if readme_paths:
                         readme = github.raw(name, branch, readme_paths[0]).decode('utf-8-sig')[:20000]
+                        if is_noise(readme):
+                            checked_project = True
+                            continue
                         if topic_index is not None:
                             score, matches = _project_match(repo, readme, topic_index)
                             use = USES[topic_index]
                         else:
-                            text = name+' '+str(repo.get('description') or '')+' '+_readme_description(readme)
+                            text = name+' '+brief(repo.get('description'),300)+' '+_readme_description(readme)
                             matches = [k for k in interests._match(text) if k in active]
                             score = len(matches) if len(readme.strip()) >= 80 else 0
                             use = '改进' + '、'.join(interests.TOPICS[k].label for k in matches[:2]) + '流程'
                         checked_project = bool(score)
                         if score:
-                            description = repo.get('description') or _readme_description(readme)
+                            description = brief(repo.get('description')) or _readme_description(readme)
                             project = metadata(repo)
                             project.update({'project_name': name.split('/')[-1], 'project_url': repo.get('html_url') or 'https://github.com/'+name,
                                 'project_description': description, 'category': 'project', 'use_case': use,

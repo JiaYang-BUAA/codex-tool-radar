@@ -136,6 +136,8 @@ def exchange(key, stats, *, body=None, usage=None, timeout=6, response_timeout=2
             else:
                 conn.request('GET', '/v1/models', headers=headers)
             stats['phase'] = 'receive'
+            if post:
+                stats['response_part'] = 'headers'
             response = conn.getresponse()
             status = response.status
             if status != 200:
@@ -149,8 +151,10 @@ def exchange(key, stats, *, body=None, usage=None, timeout=6, response_timeout=2
                 return status, raw
             size = 4_000_000 if post else 2_000_000
             if post:
+                stats['response_part'] = 'body'
                 media = response.getheader('Content-Type', '')
                 if isinstance(media, str) and media.partition(';')[0].strip().lower() == 'text/event-stream':
+                    stats['response_part'] = 'stream'
                     try:
                         return status, _read_events(response, sock, deadline)
                     finally:

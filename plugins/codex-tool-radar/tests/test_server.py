@@ -88,7 +88,7 @@ class ServerTests(unittest.TestCase):
         (directory/'context.json').write_text('{"recent_threads":[{"title":"private-title"}],"usage_evidence":[]}')
         result = self.call('tools/call', {'name': 'radar_snapshot'})['result']
         data = result['structuredContent']
-        self.assertEqual(settings | MODEL_DEFAULTS | {'min_stars':0,'work_days':7,'repeat_days':0,'auto_update':False}, data['settings'])
+        self.assertEqual(settings | MODEL_DEFAULTS | {'min_stars':0,'work_days':7,'repeat_days':0,'auto_update':False,'notify_recommendations':True}, data['settings'])
         self.assertIsNone(data['reports']['recommend'])
         self.assertEqual([{'kind': 'skill'}], data['reports']['inventory']['items'])
         self.assertNotIn('private-', json.dumps(result))
@@ -192,8 +192,18 @@ class ServerTests(unittest.TestCase):
             path.write_text(invalid,encoding='utf8')
             self.assertEqual(self.server.snapshot()['reports']['recommend'],success)
         path.write_text(json.dumps(preview),encoding='utf8')
-        report = self.server.snapshot()['reports']['recommend']
-        self.assertEqual(report, {'search_stats':preview['search_stats'],'candidates':[candidate]})
+        snapshot = self.server.snapshot()
+        self.assertEqual(snapshot['reports']['recommend'],success)
+        self.assertEqual(snapshot['ranking_preview']['candidates'][0]['full_name'],'demo/preview')
+        preview['candidates'].append(dict(full_name='org/.config',description='CONFIG_ONE=y '*19000))
+        preview['candidates'][0].update(project_description='useful '*1000,readme_excerpt='private')
+        path.write_text(json.dumps(preview),encoding='utf8')
+        snapshot = self.server.snapshot()
+        self.assertEqual(snapshot['reports']['recommend'],success)
+        self.assertEqual(len(snapshot['ranking_preview']['candidates']),1)
+        self.assertLessEqual(len(snapshot['ranking_preview']['candidates'][0]['project_description']),220)
+        self.assertNotIn('CONFIG_ONE',str(snapshot))
+        self.assertNotIn('private',str(snapshot['ranking_preview']))
         self.assertEqual(json.loads((folder/'recommend.json').read_text()),success)
 
     def test_discovery_panel_keeps_decisions_without_bulk_inputs(self):
@@ -293,7 +303,7 @@ class ServerTests(unittest.TestCase):
     def test_recommend_and_settings_exposed(self):
         spec = next(t for t in self.call('tools/list')['result']['tools'] if t['name']=='radar_run')
         self.assertIn('recommend',spec['inputSchema']['properties']['action']['enum'])
-        self.assertEqual({'recommend_hours':0,'updates_hours':0,'auto_update':False,'use_codex_model':True,'recommendation_count':8,'min_stars':0,'work_days':7,'repeat_days':-2,**MODEL_DEFAULTS}, self.server.snapshot()['settings'])
+        self.assertEqual({'recommend_hours':0,'updates_hours':0,'auto_update':False,'notify_recommendations':True,'use_codex_model':True,'recommendation_count':8,'min_stars':0,'work_days':7,'repeat_days':-2,**MODEL_DEFAULTS}, self.server.snapshot()['settings'])
         self.assertIn('error',self.call('tools/call',{'name':'radar_settings','arguments':{'recommend_hours':True,'updates_hours':24}}))
         self.assertIn('error',self.call('tools/call',{'name':'radar_settings','arguments':{'recommend_hours':0,'updates_hours':0,'use_codex_model':None}}))
         for count in (None, True, 0, 31, 1.5, '8'):

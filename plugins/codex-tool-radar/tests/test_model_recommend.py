@@ -70,10 +70,11 @@ class ModelTests(unittest.TestCase):
             def model(home,prompt,schema,model_id,effort,*,usage):
                 if 'needs' in schema['properties']:
                     return {'needs':[{'query':'pdf table extraction','pain_point':'提取报告'}]}
-                self.assertEqual(schema['properties']['selected']['maxItems'],limit)
+                slots = schema['properties']['selected']['maxItems']
+                self.assertEqual(slots,limit if limit==1 else limit//2)
                 data=json.loads(prompt.split('DATA=',1)[1])
-                self.assertGreaterEqual(len(data['candidates']),limit)
-                return {'selected':[{'candidate_id':f'demo/pdf{i}','reason':'减少步骤','use_case':'报告','project_description':'提取','existing_tools_comparison':'补充'} for i in range(limit)],'summary':'推荐'}
+                self.assertGreaterEqual(len(data['candidates']),slots)
+                return {'selected':[{'candidate_id':row['candidate_id'],'reason':'减少步骤','use_case':'报告','project_description':'提取','existing_tools_comparison':'补充'} for row in data['candidates'][:slots]],'summary':'推荐'}
             with patch('radar.model_recommend.GitHub',Many),patch('radar.model_recommend._run_model',side_effect=model):
                 result=recommend_with_codex(Path('unused'),limit=limit)
             self.assertEqual(len(result['candidates']),limit)
@@ -135,7 +136,8 @@ class ModelTests(unittest.TestCase):
             preview = recommend_with_codex(Path('unused'))
             self.assertEqual('invalid_selection',preview['partial_error'])
             self.assertTrue(preview['search_stats']['ranking_fallback'])
-            self.assertEqual(['demo/pdf'],[row['full_name'] for row in preview['candidates']])
+            self.assertEqual([],preview['candidates'])
+            self.assertEqual(['demo/pdf'],[row['full_name'] for row in preview['preview_candidates']])
             self.assertNotIn('invented/repo',str(preview))
 
     @patch('radar.model_recommend.scan', return_value={'items':[]})
@@ -264,6 +266,8 @@ class ExpansionTests(unittest.TestCase):
     def test_bounded_pool_across_rounds(self,*_):
         self.hits=[[f'file{n}' for n in range(60)], ['other'], [f'new{n}' for n in range(30)]]
         result=self.recommend([[],[]],limit=8)
-        self.assertEqual([len(p['candidates']) for p in self.prompts],[40,20])
-        self.assertEqual(result['search_stats']['verified'],60)
+        self.assertEqual([len(p['candidates']) for p in self.prompts],[20,20])
+        self.assertEqual(result['search_stats']['verified'],40)
+        self.assertEqual(result['search_stats']['evaluated'],40)
+        self.assertEqual(self.hits,[[f'new{n}' for n in range(30)]])
         self.assertEqual(self.prompts[0]['candidates'][1]['candidate_id'],'demo/other')

@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN" data-type="software"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="page-type" content="software"><meta name="site-kind" content="software"><meta name="description" content="根据近期工作发现 GitHub 工具，追踪常用 Skill 与更新。"><title>工具雷达</title><style>/*STYLE*/</style></head>
 <body><a class="skip" href="#workspace">跳到工作台</a><main class="shell">
-<header class="masthead"><div class="brand"><span class="brand-mark" aria-hidden="true"><!--RADAR_ICON--></span><div><div class="brand-title"><h1>工具雷达</h1><small id="brand-version"></small></div><span class="connection" id="connection"><i></i><span id="connection-label">正在连接</span></span></div></div><div class="header-actions"><nav class="navigation" aria-label="页面"><button class="nav-button active" data-tab="workspace" aria-pressed="true">工作台</button><button class="nav-button" data-tab="history" aria-pressed="false">推荐历史</button><button class="nav-button" data-tab="installed" aria-pressed="false">已安装</button><button class="nav-button" data-tab="efficiency" aria-pressed="false">效率诊断</button><button class="nav-button" data-tab="calls" aria-pressed="false">调用记录</button><button class="nav-button" data-tab="settings" aria-pressed="false">设置</button></nav><button id="refresh" type="button" class="icon-button page-refresh" title="重新读取并显示最新结果"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M5 8a8 8 0 0 1 13-3l2 3M4 16l2 3a8 8 0 0 0 13-3"/></svg><span>刷新页面</span></button></div></header>
+<header class="masthead"><div class="brand"><span class="brand-mark" aria-hidden="true"><!--RADAR_ICON--></span><div><div class="brand-title"><h1>工具雷达</h1><small id="brand-version"></small></div><span class="connection" id="connection"><i></i><span id="connection-label">正在连接</span></span></div></div><div class="header-actions"><nav class="navigation" aria-label="页面"><button class="nav-button active" data-tab="workspace" aria-pressed="true"><span id="tab-highlight" aria-hidden="true"></span>工作台</button><button class="nav-button" data-tab="history" aria-pressed="false">推荐历史</button><button class="nav-button" data-tab="installed" aria-pressed="false">已安装</button><button class="nav-button" data-tab="efficiency" aria-pressed="false">效率诊断</button><button class="nav-button" data-tab="calls" aria-pressed="false">调用记录</button><button class="nav-button" data-tab="settings" aria-pressed="false">设置</button></nav><button id="refresh" type="button" class="icon-button page-refresh" title="重新读取并显示最新结果"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M5 8a8 8 0 0 1 13-3l2 3M4 16l2 3a8 8 0 0 0 13-3"/></svg><span>刷新页面</span></button></div></header>
 
 <div id="connection-error" class="notice error" role="alert" hidden></div>
 <div id="upgrade-notice" class="notice" role="status" hidden></div>
@@ -92,7 +92,7 @@
   <button type="button" id="resume-recommend" class="primary" hidden disabled></button>
 </div>
 <details id="ranking-preview" class="workspace-fold" hidden>
-  <summary id="preview-label">待筛选候选</summary>
+  <summary id="preview-label">临时候选 · 尚未完成 AI 筛选</summary>
   <div id="preview-list"></div>
 </details>
 <p id="recommend-fallback" role="status" hidden></p>
@@ -105,6 +105,10 @@
   </div>
   <p id="copy-result" role="status" hidden></p>
   <textarea id="install-prompt" aria-label="Codex 安装提示词" readonly hidden rows="5"></textarea>
+</div>
+<div id="no-recommendations" class="empty compact" hidden>
+  <strong>尚无正式推荐</strong>
+  <span>本次生成未完成，暂时没有可勾选的项目。</span>
 </div>
 <div id="candidates" class="candidates"></div>
 <details id="discovery" hidden>
@@ -331,7 +335,18 @@
     <option value="90">90 天内不重复</option><option value="-1">永久不重复</option>
   </select>
 </div>
-<div class="setting-row"><div><label for="recommend-hours">工具推荐</label><p>结合近期工作和长期方向，定期查找热门新项目及已有工具的增强方案。</p></div><select id="recommend-hours" name="recommend_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div><div class="setting-row"><div><label for="updates-hours">更新检查</label><p>检查已有工具是否有更新，不执行安装或升级。</p></div><select id="updates-hours" name="updates_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div>
+<div class="setting-row"><div><label for="recommend-hours">工具推荐</label><p>结合近期工作和长期方向，定期查找热门新项目及已有工具的增强方案。</p></div><select id="recommend-hours" name="recommend_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div>
+<div class="setting-row">
+  <div>
+    <label for="notify-recommendations">推荐完成提醒</label>
+    <p id="notify-recommendations-info">手动或定时推荐结束后，Windows 会静音通知你结果，不显示工作内容。</p>
+  </div>
+  <label class="toggle-control">
+    <input type="checkbox" id="notify-recommendations" name="notify_recommendations" role="switch" checked disabled aria-describedby="notify-recommendations-info">
+    <span class="toggle-track" aria-hidden="true"></span><span id="notify-recommendations-label" aria-hidden="true">开启</span>
+  </label>
+</div>
+<div class="setting-row"><div><label for="updates-hours">更新检查</label><p>检查已有工具是否有更新，不执行安装或升级。</p></div><select id="updates-hours" name="updates_hours"><option value="0">关闭，仅手动</option><option value="6">每 6 小时</option><option value="12">每 12 小时</option><option value="24">每天</option><option value="72">每 3 天</option><option value="168">每周</option></select></div>
 <div class="setting-row version-update">
   <div>
     <label for="auto-update">工具雷达自动更新</label>
@@ -343,6 +358,6 @@
     <span class="toggle-track" aria-hidden="true"></span><span id="auto-update-label" aria-hidden="true">开启</span>
   </label>
 </div>
-</form><details class="settings-note"><summary>后台运行方式</summary><p>后台任务每 15 分钟判断是否到达所选周期。Windows 已登录、电脑清醒且有网络时即可运行，关闭 Codex 也会继续检查。电脑休眠或离线期间可能延后。</p><p>关闭周期不会中断已经开始的检查。工具雷达自动更新只升级雷达本身。已安装工具的更新检查只读，需另行确认升级。</p></details><div class="settings-footer"><span id="version">工具雷达 1.0.9</span><span>本地运行</span></div></section>
+</form><details class="settings-note"><summary>后台运行方式</summary><p>后台任务每 15 分钟判断是否到达所选周期。Windows 已登录、电脑清醒且有网络时即可运行，关闭 Codex 也会继续检查。电脑休眠或离线期间可能延后。</p><p>关闭周期不会中断已经开始的检查。工具雷达自动更新只升级雷达本身。已安装工具的更新检查只读，需另行确认升级。</p></details><div class="settings-footer"><span id="version">工具雷达 1.0.14</span><span>本地运行</span></div></section>
 <footer class="app-credit">Designed by +羊 and codex</footer>
 </main><script type="module">/*SCRIPT*/</script></body></html>

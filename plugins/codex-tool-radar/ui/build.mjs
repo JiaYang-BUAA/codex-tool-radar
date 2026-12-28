@@ -3,7 +3,7 @@ import {readFile,writeFile} from 'node:fs/promises';
 import {spawnSync} from 'node:child_process';
 const result=await build({entryPoints:['app.js'],bundle:true,write:false,minify:true,format:'esm',target:'es2022'});
 const script=result.outputFiles[0].text.replace(/<\/script/gi,()=>'<\\/script');
-const style=await readFile('style.css','utf8');
+const style=(await Promise.all(['style.css','motion.css'].map(path=>readFile(path,'utf8')))).join('\n');
 const logo=(await readFile('../assets/radar.svg','utf8')).trim();
 // Functional replacements preserve literal $&, $`, $' and $$ in SDK code.
 const html=(await readFile('index.html','utf8')).replace('<!--RADAR_ICON-->',()=>logo).replace('/*STYLE*/',()=>style).replace('/*SCRIPT*/',()=>script);

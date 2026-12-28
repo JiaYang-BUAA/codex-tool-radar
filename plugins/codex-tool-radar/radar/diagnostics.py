@@ -14,7 +14,10 @@ def network(data):
     route, attempts, phase = (data.get(k) for k in ('route', 'attempts', 'phase'))
     if (route in ('direct', 'environment', 'system', 'unknown') and phase in ('connect', 'send', 'receive', 'http')
             and type(attempts) is int and 0 <= attempts <= 2):
-        return dict(route=route, attempts=attempts, phase=phase)
+        safe = dict(route=route, attempts=attempts, phase=phase)
+        if phase == 'receive' and data.get('response_part') in ('headers', 'stream', 'body'):
+            safe['response_part'] = data['response_part']
+        return safe
     return {}
 
 
@@ -25,6 +28,8 @@ def encode_error(exc):
     text = 'radar-model:' + code
     if meta:
         text += '|{route}|{attempts}|{phase}'.format(**meta)
+        if 'response_part' in meta:
+            text += '|' + meta['response_part']
     return text
 
 
@@ -33,8 +38,9 @@ def decode_error(stderr):
     if parts[0] not in MESSAGES:
         return None
     exc = ModelError(parts[0])
-    if len(parts) == 4 and parts[2] in ('0', '1', '2'):
-        exc.network = network(dict(route=parts[1], attempts=int(parts[2]), phase=parts[3]))
+    if len(parts) in (4,5) and parts[2] in ('0', '1', '2'):
+        exc.network = network(dict(route=parts[1], attempts=int(parts[2]), phase=parts[3],
+                                   response_part=parts[4] if len(parts)==5 else None))
     return exc
 
 
@@ -63,6 +69,15 @@ def collect(runs):
     return [item for row in rows if (item := _entry(row))][:LIMIT]
 
 
+def message(row):
+    code = row['error_code']
+    if code in ('api_network','api_timeout') and row.get('phase') == 'receive':
+        where = {'headers':'等待 OpenAI API 返回响应头时', 'stream':'读取 OpenAI API 流式响应时',
+                 'body':'读取 OpenAI API 响应正文时'}.get(row.get('response_part'),'接收 OpenAI API 响应时')
+        return where + ('连接中断' if code == 'api_network' else '超时') + '。未自动重发，费用以账单为准。'
+    return MESSAGES[code]
+
+
 def public(runs):
-    return [dict(code=row['error_code'], error=MESSAGES[row['error_code']], stage=row['stage'],
+    return [dict(code=row['error_code'], error=message(row), stage=row['stage'],
                  completed_at=row['completed_at'], **network(row)) for row in collect(runs)]

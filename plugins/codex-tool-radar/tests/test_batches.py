@@ -40,6 +40,7 @@ class Pool(unittest.TestCase):
         def start(patcher):
             self.addCleanup(patcher.stop)
             return patcher.start()
+        start(patch('radar.scheduler._queue_notice'))
         start(patch.dict(os.environ,{'TOOL_RADAR_OPENAI_API_KEY':'sk-test-only'}))
         self.inventory = start(patch('radar.model_recommend.scan',return_value={'items':[]}))
         start(patch('radar.model_recommend.recent_work',return_value={}))
@@ -75,8 +76,11 @@ class Pool(unittest.TestCase):
         rows = json.loads(prompt.partition('\nDATA=')[2])['candidates']
         self.candidates.append([row['candidate_id'] for row in rows])
         run = read_json(self.state/'schedule-runs.json',{})['recommend']
-        view = retry.read_preview(self.state,run['run_id'],'ranking')
-        self.assertEqual(view['total'],len(rows))
+        current = retry.progress(self.state, run['run_id'])
+        self.assertIn(current, ('ranking','extra_ranking'))
+        view = retry.read_preview(self.state,run['run_id'],current)
+        self.assertGreaterEqual(view['total'],len(rows))
+        self.assertEqual(view['evaluated'] + view['total'], view['verified'])
         self.assertNotIn('private',json.dumps(view))
         if self.fail:
             raise ModelError('api_timeout')
@@ -210,6 +214,8 @@ class Pool(unittest.TestCase):
             row.update(description='Research literature manager')
         def get(path):
             if '/git/trees/' in path:
+                tick = read_json(self.state/retry.PROGRESS,{})
+                self.assertEqual((tick['stage'], tick['activity']), ('search','reading'))
                 if self.fail:
                     raise GitHubError('offline')
                 return {'tree':[{'type':'blob','path':'README.md'}]}
@@ -252,6 +258,18 @@ class Pool(unittest.TestCase):
         self.rows[0]['description'] += ' new information'
         self.execute()
         self.assertEqual(self.calls,['plan','rank','rank','rank'])
+
+    def test_two_identical_large_rounds_reuse_both_rankings(self):
+        self.configure(repeat_days=0, recommendation_count=10)
+        first = self.execute()
+        self.assertTrue(first['search_stats']['split_ranking'])
+        self.assertEqual(self.calls, ['plan','rank','rank'])
+        self.assertEqual([len(group) for group in self.candidates], [30,30])
+        same = self.execute()
+        self.assertTrue(same['search_stats']['rank_reused'])
+        self.assertEqual([i['full_name'] for i in same['candidates']],[i['full_name'] for i in first['candidates']])
+        self.assertEqual(self.calls, ['plan','rank','rank'])
+        self.assertEqual(len(same['candidates']), 10)
 
     def test_migrate_recent_old_report_only_queued_public_names(self):
         first = self.execute()

@@ -319,9 +319,51 @@ def valid_repo(value):
     return value
 
 
+def is_noise(text):
+    """Reject machine output, not tools that happen to mention configs, logs or code."""
+    if not isinstance(text, str) or not text:
+        return False
+    # Inspect the original prefix before clipping display text or ranking by keywords.
+    # A real introduction followed by a fenced usage example is still useful.
+    sample = text[:1600].lstrip('\ufeff \t\r\n')
+    intro, fence, _ = sample.partition('```')
+    if fence and len(intro.strip()) >= 60:
+        sample = intro
+    # Badge-heavy READMEs often contain dozens of href=, src= and alt= attributes.
+    if '<' in sample:
+        sample = re.sub(r'</?[a-zA-Z][^>\n]{0,500}>', ' ', sample)
+    if re.match(r'[#/*! \t-]*(?:automatically generated file|auto-generated file|code generated\b)'
+                r'.{0,100}\bdo not edit\b', sample, re.I | re.S):
+        return True
+    if len(sample) < 60:
+        return False
+    if len(re.findall(r'\bCONFIG_[\w.-]+\s*(?:=|is not set\b)', sample)) >= 4:
+        return True
+    if len(re.findall(r'(?<!\S)[\w.-]{1,64}\s*=(?!=)\s*\S+', sample)) >= 10:
+        return True
+    if len(re.findall(r'\b\d{2}:\d{2}:\d{2}\b|(?:^|\[)(?:INFO|DEBUG|TRACE|WARN(?:ING)?|ERROR|FATAL)\b',
+                      sample, re.M)) >= 6:
+        return True
+    # Dense JSON or source listings, including minified one-line payloads.
+    syntax = len(re.findall(r'[;{}()\[\]<>:=]', sample))
+    return syntax >= 20 and syntax * 8 > len(sample) and (
+        sample.count(';') >= 6 or sample.count('":') >= 6
+        or len(re.findall(r'\b(?:def|return|import|function|class|const|var|let)\s', sample)) >= 6)
+
+
+def brief(text, limit=500):
+    """Bound public summaries and strip control characters even for legacy cached data."""
+    if not isinstance(text, str) or limit <= 0 or is_noise(text):
+        return ''
+    sample = re.sub(r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]', ' ', text[:max(2048, limit*4)])
+    value = ' '.join(sample.split())
+    return value if len(value) <= limit else value[:limit-1].rstrip() + '…'
+
+
 def metadata(data):
-    return {k: data.get(k) for k in ('full_name', 'html_url', 'description', 'stargazers_count',
+    return {k: data.get(k) for k in ('full_name', 'html_url', 'stargazers_count',
             'pushed_at', 'archived', 'default_branch', 'topics')} | {
+        'description': brief(data.get('description')),
         'license': (data.get('license') or {}).get('spdx_id'),
         'checked_at': datetime.now(timezone.utc).isoformat(),
         'verification': 'metadata_only_not_tested',
@@ -346,7 +388,7 @@ def search(github, queries, installed, shown, limit=15, *, excluded=()):
             data = github.get('/search/repositories?' + urlencode({'q': query + ' archived:false', 'per_page': min(limit, 30), 'sort': 'updated'}))
             for repo in data.get('items', []):
                 name = repo['full_name']
-                if name.lower() in excluded:
+                if name.lower() in excluded or is_noise(repo.get('description')):
                     continue
                 item = results.setdefault(name, metadata(repo) | {'matched_queries': []})
                 item['matched_queries'].append(query)

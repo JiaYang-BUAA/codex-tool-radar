@@ -89,6 +89,7 @@ def load_settings(home, *, warnings=None, catalog=None, root=None):
     settings.update(model_options(data, home, strict=False, catalog=catalog))
     settings.update(planning_overrides(data, home, strict=False, catalog=catalog))
     settings['auto_update'] = not recovery and data.get('auto_update') is True
+    settings['notify_recommendations'] = not recovery and data.get('notify_recommendations', True) is True
     settings.update(windows(data))
     settings['min_stars'] = validate_min_stars(data.get('min_stars', 0))
     count = data.get('recommendation_count', 8)
@@ -185,13 +186,15 @@ def needs_update_setup(home, root, settings, info):
                 and (not info.get('registered') or info.get('target') != _task_target(home, root)))
 
 
-def save_settings(home, root, recommend_hours, updates_hours, configure=None, use_codex_model=None, recommendation_count=None, min_stars=None, sealed_key=None, work_days=None, repeat_days=None, auto_update=None, _sync_updates=False, **model_fields):
+def save_settings(home, root, recommend_hours, updates_hours, configure=None, use_codex_model=None, recommendation_count=None, min_stars=None, sealed_key=None, work_days=None, repeat_days=None, auto_update=None, _sync_updates=False, notify_recommendations=None, **model_fields):
     planning_keys = {key for pair in PLANNING_FIELDS.values() for key in pair}
     if set(model_fields) - set(MODEL_DEFAULTS) - planning_keys:
         raise ValueError('Unknown model preference')
     values = {'recommend_hours': recommend_hours, 'updates_hours': updates_hours}
     if any(type(v) is not int or v not in INTERVALS for v in values.values()):
         raise ValueError('Unsupported interval')
+    if notify_recommendations is not None and type(notify_recommendations) is not bool:
+        raise ValueError('Invalid notification preference')
     if auto_update is not None and type(auto_update) is not bool:
         raise ValueError('Invalid self-update setting')
     if use_codex_model is not None and type(use_codex_model) is not bool:
@@ -219,6 +222,8 @@ def save_settings(home, root, recommend_hours, updates_hours, configure=None, us
         values.update({k:previous[k] for k in planning_keys if k in previous and k not in model_fields})
         values.update(planning_overrides(model_fields, home))
         values['auto_update'] = previous.get('auto_update', False) if auto_update is None else auto_update
+        values['notify_recommendations'] = (previous.get('notify_recommendations', True)
+                                            if notify_recommendations is None else notify_recommendations)
         periods = {'work_days':work_days, 'repeat_days':repeat_days}
         values.update(windows(previous | {k:v for k,v in periods.items() if v is not None}))
         values['min_stars'] = validate_min_stars(previous.get('min_stars', 0) if min_stars is None else min_stars)
@@ -323,6 +328,75 @@ def _read_runs(state, instant):
     if changed:
         atomic_json(path, runs)
     return runs
+
+
+# One receipt shared by all open workspaces and the independent scheduled task.
+# It contains only the opaque run ID, never recommendations or user activity.
+def acknowledge_recommendation(state, run_id):
+    if not retry.valid_id(run_id):
+        raise ValueError('Invalid run ID')
+    run = read_json(state/'schedule-runs.json', {}).get('recommend', {})
+    if run.get('run_id') != run_id or run.get('status') not in ('completed', 'partial', 'failed'):
+        return False
+    atomic_json(state/'notification-seen.json', {'run_id': run_id}, backup=False)
+    return True
+
+
+def _notice_enabled(state):
+    warnings = []
+    data = read_json(state/'settings.json', {}, warnings=warnings)
+    return not warnings and data.get('notify_recommendations', True) is True
+
+
+def _notice_message(run, report):
+    if run['status'] == 'failed':
+        return '推荐生成失败', '打开工具雷达查看原因或重试。'
+    stats = report.get('search_stats') or {}
+    candidates = report.get('candidates')
+    if (run['status'] == 'partial' or report.get('partial_error') or stats.get('ranking_fallback')
+            or not isinstance(candidates, list) or (not candidates and report.get('errors'))):
+        return '推荐未完整生成', '打开工具雷达查看进度和可用结果。'
+    if stats.get('batch_empty'):
+        return '本批没有新项目', '已保留上一批推荐。'
+    if not candidates:
+        return '推荐已完成', '本次没有符合条件的项目。'
+    return '推荐已生成', f'共 {len(candidates)} 个推荐项目，打开工作台查看。'
+
+
+def _queue_notice(home, root, run, report, scheduled):
+    # Delivery is best effort. Even a broken desktop must never fail a saved
+    # recommendation, block the run lock, or cause a second paid request.
+    try:
+        script = root/'scripts'/'radar.py'
+        if os.name != 'nt' or not script.is_file() or not _notice_enabled(home/'tool-radar'):
+            return
+        title, message = _notice_message(run, report)
+        # A scheduled job can finish between two idle 30 s snapshots. Active
+        # workspaces poll every 4 s. Give the UI one chance to show the result.
+        delay = 32 if scheduled else 6
+        env = {k:v for k,v in os.environ.items() if k.upper() in (
+            'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA')}
+        proc = subprocess.Popen(
+            [sys.executable, '-I', '-S', '-B', '-X', 'utf8', str(script), '--desktop-notice',
+             str(home), run['run_id'], str(delay), title, message],
+            env=env, cwd=str(root), creationflags=subprocess.CREATE_NO_WINDOW,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Reap handles in the long-lived MCP server. A schedule-tick process
+        # stays alive until its notification finishes, outside all task locks.
+        import threading
+        threading.Thread(target=proc.wait, daemon=not scheduled, name='radar-notice').start()
+    except Exception:
+        pass
+
+
+def notice_pending(state, run_id):
+    # Re-read the preference at delivery. An opt-out, a newer job or an
+    # already displayed result supersedes a pending banner.
+    if not retry.valid_id(run_id) or not _notice_enabled(state):
+        return False
+    run = read_json(state/'schedule-runs.json', {}).get('recommend', {})
+    return (run.get('run_id') == run_id and run.get('status') in ('completed', 'partial', 'failed')
+            and read_json(state/'notification-seen.json', {}).get('run_id') != run_id)
 
 
 def run_action(home, root, action, query=None, runner=subprocess.run, *, scheduled_at=None,
@@ -435,6 +509,8 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
                 else:
                     retry.clear(state)
             atomic_json(state/'schedule-runs.json', runs)
+            if action == 'recommend':
+                _queue_notice(home, root, runs[action], report, scheduled_at is not None)
             return report
         except Exception as exc:
             runs[action].update(status='failed', completed_at=now().isoformat())
@@ -449,6 +525,8 @@ def run_action(home, root, action, query=None, runner=subprocess.run, *, schedul
                     runs[action]['error_code'] = exc.code
                     runs[action].update(diagnostics.network(getattr(exc, 'network', None)))
             atomic_json(state/'schedule-runs.json', runs)
+            if action == 'recommend':
+                _queue_notice(home, root, runs[action], {}, scheduled_at is not None)
             if isinstance(exc, ModelError):
                 raise exc from None
             raise RuntimeError('Tool radar check did not complete') from None

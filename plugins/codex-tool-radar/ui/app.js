@@ -1,18 +1,21 @@
 import {App,applyDocumentTheme,applyHostStyleVariables} from '@modelcontextprotocol/ext-apps';
 import {OpenAIExtensions} from '@openai/mcp-extensions/app';
-const version = '1.0.9';
+import {setMotion,flashMotion} from './motion.js';
+const version = '1.0.14';
 const app = new App({name: 'codex-tool-radar', version}, {}, {autoResize: false});
 new OpenAIExtensions(app);
 const defaultModel = 'gpt-6.2-sol';
 const efforts = {default:'模型默认', none:'关闭推理', minimal:'最低', low:'低', medium:'中', high:'高', xhigh:'超高', max:'极高（max）'};
 const standardEfforts = ['low', 'medium', 'high', 'xhigh'];
 const defaultSettings = {
+  notify_recommendations: true,
   recommend_hours: 0, updates_hours: 0, auto_update:true, use_codex_model: true, recommendation_count: 8, min_stars: 0, work_days: 7, repeat_days: -2,
   model_provider: 'codex', codex_model: defaultModel, api_model: defaultModel, reasoning_effort: 'high',
 };
 const state = {
   reports: {},
   recommendationRun: null,
+  rankingPreview: null,
   diagnosisRun: null,
   batch: null,
   updateProgress: null,
@@ -45,6 +48,22 @@ let nextRetry = 2000;
 let lastRead = 0;
 let stopResize;
 const $=selector=>document.querySelector(selector);
+const canMove = () => !document.hidden && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+function animateChange(node, frames, duration, delay=0) {
+  if (!node?.animate || !canMove()) return;
+  return node.animate(frames,{duration,delay,easing:'cubic-bezier(.22,.78,.22,1)',fill:'backwards'});
+}
+// Status icons have no text. Keep the same SVG and its current animation when only a count changes.
+function statusText(node,text) {
+  if (node.textContent === text) return;
+  if (node.lastChild?.nodeType === 3) node.lastChild.data = text;
+  else node.append(document.createTextNode(text));
+}
+function showActivity(node,kind) {
+  const changed = node.firstElementChild?.dataset.motion !== kind;
+  const icon = setMotion(node,kind);
+  if (changed && icon) animateChange(icon,[{opacity:.42,transform:'scale(.84)'},{opacity:1,transform:'none'}],175);
+}
 const statuses={up_to_date:'无新增变化',update_available:'发现更新',different_unverified:'差异待核实',local_modified:'本地有修改',local_modified_upstream_changed:'本地及上游变化',unknown_source:'尚未核实',unverifiable:'暂无法核实',check_failed:'检查失败',installed_ahead:'安装版本较新'};
 const workPresets = new Set([1, 3, 7, 14, 30]);
 const repeatIntervals = new Set([-2, 0, 7, 30, 90, -1]);
@@ -54,7 +73,13 @@ const intervals=new Set([0,6,12,24,72,168]);
 function el(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=String(text);return n}
 function date(value,full=false){if(!value)return '时间未记录';const d=new Date(value);if(Number.isNaN(d.valueOf()))return '时间未核实';return d.toLocaleString('zh-CN',full?{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}:{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'})}
 function unpack(response){if(response?.isError)throw new Error(response.content?.find(c=>c.type==='text')?.text||'工具执行失败');if(response?.structuredContent)return response.structuredContent;for(const c of response?.content||[])if(c.type==='text'){try{return JSON.parse(c.text)}catch{}}return response||{}}
-function notice(text,error=false){$('#notice').hidden=!text;$('#notice').textContent=text;$('#notice').classList.toggle('error',error)}
+function notice(text,error=false,kind=null){
+  const node=$('#notice');
+  node.hidden=!text;
+  statusText(node,text);
+  node.classList.toggle('error',error);
+  setMotion(node,text ? (error?'error':kind) : null);
+}
 function empty(target,title,detail,compact=false){target.replaceChildren();const box=el('div','empty'+(compact?' compact':''));box.append(el('strong','',title),el('span','',detail));target.append(box)}
 function safeLink(value){try{const u=new URL(value);return u.protocol==='https:'&&u.hostname==='github.com'?u.href:null}catch{return null}}
 const statusHelp = {
@@ -155,7 +180,7 @@ function setupHelp() {
     'planning-model': '只负责从工作记录里提炼需求和搜索词。最后挑选项目仍用主模型。',
     'planning-custom': '输入同一额度来源支持的模型 ID，只用于分析工作和生成检索词。',
     'planning-effort': '只影响整理工作需求和提炼检索词的推理量。调高可能增加响应时间和模型用量。',
-    'preview-label': '这些候选已读过项目说明，仍在等待筛选。预览不计入推荐历史和推荐次数。',
+    'preview-label': '仅预览尚未完成 AI 筛选的项目。临时候选无法勾选安装，也不计入推荐历史和推荐次数。',
     'copy-install': '根据勾选的项目生成安装提示词。粘贴到 Codex 并发送后才会交给它处理，复制本身不会安装。',
     'select-all': '只勾选本页当前显示的项目，下一步可复制安装提示词。勾选不会安装。',
     'select-updates': '只勾选本次筛选范围内可更新的工具。点击“复制更新提示词”后仍需发给 Codex 处理。',
@@ -184,6 +209,7 @@ function setupHelp() {
     'remove-github-token': '移除本机保存的令牌。之后将尝试环境变量、GitHub CLI 或匿名访问。',
     'repeat-days': '智能模式优先新项目，仓库有变化或出现新需求时可再次推荐。固定间隔按上次推荐计算。不限制仍会排除已安装和已屏蔽的项目。',
     'recommend-hours': '自动生成新推荐的间隔。开启 AI 后，定时生成也可能消耗模型额度。选“关闭，仅手动”可停用定时生成。',
+    'notify-recommendations': '推荐成功或失败都会提醒。正在查看工作台时不重复提醒。Windows 勿扰模式可能隐藏通知横幅。关闭提醒不会停止定时推荐。',
     'updates-hours': '定时轮流检查已安装工具，每轮最多检查 4 项。只查询更新，不升级工具，也不调用模型。',
     'auto-update': '每 24 小时检查一次工具雷达的新版本。通过支持的安装方式安装且文件未修改时可自动升级，不会升级其他工具。',
   };
@@ -265,7 +291,29 @@ function badge(status) {
   node.onblur = () => { if (activeTip === tip) hideStatusTip(); };
   return node;
 }
+// A desktop notification is suppressed only after this run has been rendered
+// on the visible, focused workspace. A hidden iframe can keep polling.
+let displayedRun = '', acknowledgedRun = '';
+function confirmDisplayedRun() {
+  const id = displayedRun;
+  if (!id || acknowledgedRun === id || document.hidden || $('#workspace').hidden ||
+      !document.hasFocus() || !state.connected || state.settings.notify_recommendations === false) return;
+  acknowledgedRun = id;
+  void call('radar_recommendation_seen', {run_id:id}).catch(() => {
+    if (acknowledgedRun === id) acknowledgedRun = '';
+  });
+}
+function rememberDisplayedRun(run) {
+  const age = Date.now() - Date.parse(run?.completed_at);
+  displayedRun = ['completed','partial','failed'].includes(run?.status) &&
+    /^[0-9a-f]{32}$/.test(run.run_id) && age >= -5000 && age < 45000 ? run.run_id : '';
+  confirmDisplayedRun();
+}
+window.addEventListener('focus', confirmDisplayedRun);
+document.addEventListener('visibilitychange', confirmDisplayedRun);
 function setTab(name){
+  const from=$('.nav-button.active');
+  const before=from?.getBoundingClientRect();
   if (name !== 'installed') cancelUpdateRetry();
   hideStatusTip();
   flushPending();
@@ -281,15 +329,40 @@ function setTab(name){
     button.classList.toggle('active', active);
     button.setAttribute('aria-pressed', String(active));
   }
+  const to=$('.nav-button.active');
+  if (before?.width && to && to!==from && canMove()) {
+    const after=to.getBoundingClientRect();
+    const pill=$('#tab-highlight');
+    if (pill && after.width) {
+      pill.getAnimations?.().forEach(a=>a.cancel());
+      to.prepend(pill);
+      animateChange(pill,[{transform:'translate('+(before.left-after.left)+'px,'+(before.top-after.top)+'px) scaleX('+(before.width/after.width)+')'},
+        {transform:'none'}],215);
+    }
+  } else if (to && $('#tab-highlight')?.parentNode!==to) to.prepend($('#tab-highlight'));
   if ((name === 'calls' || name === 'efficiency') && lastRead && Date.now() - lastRead >= 15000) return snapshot();
+  if (name === 'workspace') confirmDisplayedRun();
   if (name === 'installed') return readInstalled(true);
   if (name === 'settings' || name === 'workspace') return loadModels();
   if (name === 'history') return loadHistory(0);
 }
 function textValue(value){if(typeof value==='string')return value;if(Array.isArray(value))return value.filter(v=>typeof v==='string').join('；');return ''}
-function firstSentence(value){const text=textValue(value).trim();if(!text)return '';return text.match(/^.*?(?:[。！？!?]|[.](?=\s|$)|$)/s)?.[0]?.trim()||text}
+// Old snapshots can contain generated configuration files in the description.
+// Bound work before scanning or adding text to the DOM, even on an older host.
+function cardText(value, limit = 500) {
+  const raw = Array.isArray(value) ? textValue(value.slice(0,8).map(v=>typeof v==='string'?v.slice(0,limit+1):'')) : textValue(value);
+  const sample = raw.slice(0,limit+1);
+  if (/automatically generated file[^\n]{0,60}do not edit/i.test(sample) ||
+      (sample.match(/\bCONFIG_[\w]+\s*(?:=|is not set)/gi) || []).length >= 3) return '';
+  return (sample.length > limit ? sample.slice(0,limit-1).replace(/[\uD800-\uDBFF]$/,'') + '…' : sample).trim();
+}
+function cardDescription(c, limit = 500) {
+  return cardText(nonempty(c.project_description) || nonempty(c.skill_description) ||
+    (c.skill_name ? '' : nonempty(c.description)),limit);
+}
+function firstSentence(value){const text=cardText(value,220);if(!text)return '';return text.match(/^.*?(?:[。！？!?]|[.](?=\s|$)|$)/s)?.[0]?.trim()||text}
 function nonempty(value){return typeof value==='string'?value.trim():''}
-function candidateName(c){return nonempty(c.project_name)||nonempty(c.skill_name)||nonempty(c.full_name)}
+function candidateName(c){return cardText(nonempty(c.project_name)||nonempty(c.skill_name)||nonempty(c.full_name),201)}
 function starCount(c){const known=Number.isSafeInteger(c.stargazers_count)&&c.stargazers_count>=0;const count=c.stargazers_count;const node=el('span','candidate-stars');node.append(el('span','star-symbol','☆'),el('span','star-value',known?new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1}).format(count):'—'));const repository=nonempty(c.full_name);const collection=Boolean(c.skill_name||c.skill_url||c.is_collection||c.collection_repository);node.title=(repository?'仓库 '+repository:'项目仓库')+' 的 Stars：'+(known?count.toLocaleString('zh-CN'):'尚未核实')+(collection?'。这是仓库总数，不代表单个 Skill。':'。');node.setAttribute('aria-label',node.title);return node}
 function repoName(item) {
   const id = nonempty(item.full_name);
@@ -324,6 +397,7 @@ function updateSelection() {
   $('#select-all').indeterminate = count > 0 && count < visible.size;
   $('#selection-count').textContent = count ? '已选 ' + count + ' 项' : '';
   $('#copy-install').disabled = !count;
+  resetCopy($('#copy-install'));
   $('#copy-result').hidden = true;
   $('#install-prompt').hidden = true;
   $('#install-prompt').value = '';
@@ -347,24 +421,38 @@ $('#copy-install').onclick = async () => {
     '请审查安装脚本，只执行安装所需的操作。若需要管理员权限、覆盖已有文件、提供密钥或付费，请先向我确认。无法在本机安装的项目请说明原因。',
     '完成后逐项验证，告诉我安装位置、验证结果、如何使用，以及是否需要重启 Codex。'
   ].join('\n');
-  return copyPrompt(prompt, field, result);
+  return copyPrompt(prompt, field, result, $('#copy-install'));
 };
 
-async function copyPrompt(prompt, field, result) {
+const copyRequests=new WeakMap();
+function resetCopy(button) {
+  copyRequests.delete(button);
+  if (button.firstElementChild?.dataset.motion!=='copy') {
+    setMotion(button,null);
+    setMotion(button,'copy');
+  }
+}
+async function copyPrompt(prompt, field, result, button) {
+  const request={};
+  copyRequests.set(button,request);
+  const current=()=>field.value===prompt && copyRequests.get(button)===request && button.isConnected;
+  setMotion(button,null);
+  setMotion(button,'copy');
   field.value = prompt;
   let copied = false;
   try {
     await window.navigator.clipboard.writeText(prompt);
     copied = true;
   } catch {
-    if (field.value !== prompt) return;
+    if (!current()) return;
     field.hidden = false;
     field.focus();
     field.select();
     try { copied = document.execCommand('copy'); } catch {}
   }
-  if (field.value !== prompt) return;
+  if (!current()) return;
   field.hidden = copied;
+  if (copied) flashMotion(button,'copied');
   result.textContent = copied ? '已复制，粘贴到 Codex 即可。' : '请复制下方提示词，粘贴到 Codex。';
   result.hidden = false;
 }
@@ -434,7 +522,7 @@ function candidateDetails(c, scenario, description) {
     ['接入条件', c.installation_requirements || c.requirements || c.integration_notes],
     ['使用限制', c.limitations],
   ]) {
-    let text = textValue(value).trim();
+    let text = cardText(value,800);
     if (!text || seen.has(text)) continue;
     seen.add(text);
     if (scenario && text.startsWith(scenario)) text = text.slice(scenario.length).trim();
@@ -448,9 +536,51 @@ function candidateDetails(c, scenario, description) {
   return details;
 }
 
+let summaryId = 0;
+function appendDescription(body, c, description) {
+  const summary = el('p','candidate-description',description || '功能说明待补充');
+  const sources = channelNames(c.discovery_channels);
+  if (sources.length) {
+    const tag = el('span','candidate-source',sources[0]);
+    tag.title = sources.join(' · ');
+    summary.prepend(tag);
+  }
+  body.append(summary);
+}
+function descriptionToggle(summary) {
+  summary.id = 'description-' + ++summaryId;
+  const toggle = el('button','description-toggle','展开简介');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-controls',summary.id);
+  toggle.setAttribute('aria-expanded','false');
+  toggle.onclick = () => {
+    const expanded = summary.classList.toggle('expanded');
+    toggle.setAttribute('aria-expanded',String(expanded));
+    toggle.textContent = expanded ? '收起简介' : '展开简介';
+    if (!expanded) measureDescriptions(summary.parentNode);
+  };
+  summary.after(toggle);
+}
+function measureDescriptions(container) {
+  const summaries = [...container.querySelectorAll('.candidate-description:not(.expanded)')];
+  const overflow = summaries.map(node => node.scrollHeight > node.clientHeight + 1);
+  summaries.forEach((node,i) => {
+    const toggle = node.nextElementSibling;
+    if (toggle?.classList.contains('description-toggle')) toggle.hidden = !overflow[i];
+    else if (overflow[i]) descriptionToggle(node);
+  });
+}
+// A panel can be hidden while refreshed, then shown at a different width.
+if (window.ResizeObserver) {
+  const observer = new window.ResizeObserver(entries => entries.forEach(({target})=>measureDescriptions(target)));
+  observer.observe($('#candidates'));
+  observer.observe($('#history-list'));
+}
+
 function candidateCard(c, history = false) {
   const row = el('article','candidate');
   const repo = repoName(c);
+  if (repo) row.dataset.repo=repo.toLowerCase();
   const url = safeLink(c.skill_url || c.project_url || c.html_url || (repo ? 'https://github.com/'+repo : ''));
   const title = el(url ? 'a' : 'span', 'candidate-title', candidateName(c));
   if (url) {
@@ -486,17 +616,8 @@ function candidateCard(c, history = false) {
     side.append(count);
   }
   body.append(top);
-  const description = nonempty(c.project_description) || nonempty(c.skill_description) || (c.skill_name ? '' : nonempty(c.description));
-  if (description || !history) {
-    const summary = el('p','candidate-description',description || '功能说明待补充');
-    const sources = channelNames(c.discovery_channels);
-    if (sources.length) {
-      const tag = el('span','candidate-source',sources[0]);
-      tag.title = sources.join(' · ');
-      summary.prepend(tag);
-    }
-    body.append(summary);
-  }
+  const description = cardDescription(c);
+  if (description || !history) appendDescription(body,c,description);
   let expanded;
   const actions = el('div','candidate-actions');
   if (history) {
@@ -581,6 +702,7 @@ async function loadHistory(offset = historyView.offset) {
     historyView.total = data.total;
     const items = data.items.filter(item => isRecord(item) && repoName(item));
     target.replaceChildren(...items.map(item => candidateCard(item,true)));
+    measureDescriptions(target);
     if (!items.length) {
       if (filter === 'dismissed') empty(target,'没有标为“不感兴趣”的项目','工作台上隐藏的仓库可在这里恢复。');
       else empty(target,'还没有推荐历史','生成推荐后，项目会保存在这里。');
@@ -620,6 +742,16 @@ async function setFeedback(repo,dismissed,useful) {
     acceptDismissed(data.dismissed_repos);
     if (state.dismissed.has(repo.toLowerCase()) !== dismissed) throw new Error('Feedback not confirmed');
     acceptRecommendationRun(data, true);
+    // Only move a row after the host has acknowledged this exact dismissal.
+    if (dismissed && !$('#workspace').hidden && canMove()) {
+      const rows=[...document.querySelectorAll('#candidates .candidate')].filter(card=>card.dataset.repo===repo.toLowerCase());
+      const exits=rows.map(card=>animateChange(card,[
+        {opacity:1,transform:'none',marginBottom:'0px'},
+        {opacity:0,transform:'translateX(6px)',marginBottom:'0px',offset:.48},
+        {opacity:0,transform:'translateX(6px)',marginBottom:-card.offsetHeight+'px'}
+      ],210));
+      await Promise.allSettled(exits.map(item=>item?.finished));
+    }
     renderCandidates();
     renderEfficiency();
     if (useful !== undefined) notice(useful ? '已标记有用，将用于判断长期关注方向。' : '已撤销有用标记。');
@@ -721,7 +853,8 @@ function recommendationHelp() {
   wrapper.setAttribute('aria-label',button.textContent);
   const run = state.recommendationRun;
   const running = recommendationRunning();
-  const current = running && Object.hasOwn(stageHelp,run.stage) ? stageHelp[run.stage] : '';
+  const current = running && readingProjects(run) ? '正在核实候选项目的公开说明和适用条件，尚未完成筛选。'
+    : running && Object.hasOwn(stageHelp,run.stage) ? stageHelp[run.stage] : '';
   const cost = !state.settings.use_codex_model ? '按本地规则筛选，不调用模型。' :
     state.settings.model_provider === 'openai' ? '模型调用按 API 用量计费。' : '模型调用消耗 Codex 额度。';
   let text = '根据选定天数内的工作重新搜索 GitHub，再筛选合适的项目。' + cost;
@@ -761,70 +894,100 @@ function elapsedTime(seconds) {
   return minutes ? minutes + ' 分 ' + total % 60 + ' 秒' : total + ' 秒';
 }
 
+// Pre-1.0.10 services could put an unfinished preview in the report slot.
+// Never pass those rows to candidateCard or the installation prompt.
+function separatePreview(report, preview) {
+  state.rankingPreview = isRecord(preview) ? preview : null;
+  if (!Array.isArray(report?.candidates)) return report;
+  const stats = report.search_stats;
+  const pending = stats?.ranking_fallback ? report.candidates : report.candidates.filter(c=>c?.ranking_fallback);
+  if (!stats?.ranking_fallback && !pending.length) return report;
+  state.rankingPreview ??= {candidates:pending, evaluated:stats?.evaluated, verified:stats?.verified,
+    total:pending.length, legacyStats:stats};
+  if (pending.length === report.candidates.length) return state.reports.recommend || null;
+  return {...report,candidates:report.candidates.filter(c=>!c?.ranking_fallback)};
+}
+
 let previewSignature;
-function renderPreview(run) {
+function renderPreview(preview, running) {
   const panel = $('#ranking-preview');
-  const preview = recommendationRunning() ? run?.preview : null;
   const rows = Array.isArray(preview?.candidates) ? preview.candidates.filter(c =>
-    isRecord(c) && candidateName(c) && !state.dismissed.has(repoName(c).toLowerCase())).slice(0,8) : [];
-  const signature = JSON.stringify([preview?.total,rows]);
+    isRecord(c) && c.installed !== true && candidateName(c) && !state.dismissed.has(repoName(c).toLowerCase()) &&
+    (!state.settings.min_stars || (Number.isSafeInteger(c.stargazers_count) && c.stargazers_count >= state.settings.min_stars))
+  ).slice(0,30).map(c=>({full_name:repoName(c), title:candidateName(c), url:installTarget(c),
+    stargazers_count:c.stargazers_count, description:cardDescription(c,220)})) : [];
+  const signature = JSON.stringify([running,preview?.total,rows]);
   if (previewSignature === signature) return;
   previewSignature = signature;
+  panel.open = false;
   panel.hidden = !rows.length;
   const list = $('#preview-list');
   list.replaceChildren();
-  if (!rows.length) {
-    panel.open = false;
-    return;
-  }
+  if (!rows.length) return;
   const count = Number.isSafeInteger(preview.total) && preview.total >= rows.length ? preview.total : rows.length;
-  $('#preview-label').textContent = '待筛选候选 · ' + (count > rows.length ? '预览 ' + rows.length + ' / ' + count : count + ' 个');
-  list.append(el('p','fineprint','AI 仍在筛选中，这些项目暂不计入推荐历史。'));
+  $('#preview-label').textContent = '临时候选 · ' + (running ? 'AI 筛选中' : '尚未完成 AI 筛选') +
+    ' · ' + (count > rows.length ? '预览 ' + rows.length + ' / ' + count : count + ' 个');
+  list.append(el('p','fineprint','仅供预览，不计入推荐历史和推荐次数。'));
   for (const c of rows) {
     const row = el('div','preview-row');
-    const url = installTarget(c);
-    const name = el(url ? 'a' : 'span','preview-title',candidateName(c));
-    if (url) {
-      name.href = url;
+    const name = el(c.url ? 'a' : 'span','preview-title',c.title);
+    if (c.url) {
+      name.href = c.url;
       name.target = '_blank';
       name.rel = 'noopener noreferrer';
     }
     row.append(name,starCount(c));
-    if (nonempty(c.project_description)) row.append(el('p','',c.project_description));
+    if (c.description) row.append(el('p','',c.description));
     list.append(row);
   }
 }
 
+function readingProjects(run) {
+  return run?.activity === 'reading' && ['search','extra_search'].includes(run.stage);
+}
+const stageIcons={prepare:'waiting',planning:'thinking',search:'searching',extra_search:'searching',
+  ranking:'filtering',extra_ranking:'filtering',saving:'saving'};
 function renderRecommendationRun() {
   const run = state.recommendationRun;
-  renderPreview(run);
   const running = recommendationRunning();
   const partial = run?.status === 'partial';
   const failed = run?.status === 'failed' || partial;
+  const preview = running ? run?.preview : state.rankingPreview || (failed && run.preview);
+  renderPreview(preview,running);
   const report = state.reports.recommend;
   const panel = $('#recommend-run');
   panel.hidden = !running && !failed;
   $('.recommend-total').hidden = !panel.hidden && !report;
-  $('#candidates').hidden = !panel.hidden && !report;
+  $('#candidates').hidden = Boolean(!report && (running || failed || preview));
+  $('#no-recommendations').hidden = Boolean(report || running || (!failed && !preview));
   const label = running ? '生成中…' : failed ? '重新生成' : '生成推荐';
-  if ($('#recommend').textContent !== label) $('#recommend').textContent = label;
+  statusText($('#recommend'),label);
+  if (running || failed) setMotion($('#recommend'),null);
   let retained = '';
   if (!panel.hidden && report) {
     const previousPartial = report.partial_error || report.errors?.some(e=>e?.code==='ranking_failed');
-    retained = (report.search_stats?.ranking_fallback
-      ? (partial ? '当前显示本轮临时候选' : '当前显示上次的临时候选')
-      : partial ? '已保留本轮已选项目' : previousPartial ? '当前显示上次的部分结果' : '当前显示上次成功结果') +
+    retained = (previousPartial ? '当前显示上次的部分结果' : '当前显示上次成功结果') +
       ' · ' + date(report.generated_at, true);
   }
   displayMessage('#retained-result', retained);
   const resume = $('#resume-recommend');
   resume.hidden = !resumeToken();
-  if (panel.hidden) return;
+  if (panel.hidden) {
+    setMotion($('#recommend-stage'),null);
+    return;
+  }
   panel.classList.toggle('running', running);
   panel.classList.toggle('failed', failed);
-  const stage = Object.hasOwn(recommendationStages, run.stage) ? recommendationStages[run.stage] : '生成推荐';
+  const reading = running && readingProjects(run);
+  const stage = reading ? '核实项目说明' :
+    Object.hasOwn(recommendationStages, run.stage) ? recommendationStages[run.stage] : '生成推荐';
+  const glyph = reading ? 'reading' : Object.hasOwn(stageIcons,run.stage) ? stageIcons[run.stage] : 'waiting';
+  showActivity($('#recommend-stage'),running ? glyph : resume.hidden ? 'error' : 'paused');
   const when = failed && run.completed_at ? ' · ' + date(run.completed_at) : '';
-  displayMessage('#recommend-stage', running ? stage + '中…' : stage + '失败' + when);
+  const {evaluated,verified} = preview || {};
+  const progress = Number.isSafeInteger(evaluated) && evaluated >= 0 && Number.isSafeInteger(verified) &&
+    verified > 0 && verified >= evaluated ? ' · 已筛选 ' + evaluated + ' / ' + verified : '';
+  displayMessage('#recommend-stage', (running ? stage + '中…' : stage + (evaluated > 0 ? '中断' : '失败') + when) + progress);
   const explanation = diagnosticText(nonempty(run.error).replace(/<[^>]*>/g,''), '本次未记录具体原因，请重新生成。');
   displayMessage('#recommend-error', failed ? explanation +
     (beforeModelRequest(run) ? ' 此阶段未发送模型请求。' : '') : '');
@@ -1039,15 +1202,18 @@ function githubRetry(epoch) {
 function renderRecommendationBasis(report) {
   const stats = report?.search_stats;
   const notes = [];
-  if (stats?.ranking_fallback) notes.push('临时候选仅核实了 README，尚未完成 AI 筛选。');
   if (stats?.plan_fallback) notes.push('本轮改用本地通用检索词。');
   if (stats?.github_limited) notes.push('本轮 GitHub 请求受限，结果可能不全。' + githubRetry(stats.github_retry_at));
   displayMessage('#recommend-fallback',notes.join(''));
 }
+let previousResults;
 function renderCandidates(){
   const report=state.reports.recommend;
-  renderDiscovery(report);
-  renderRecommendationBasis(report);
+  const fresh=lastRead && report?.generated_at && previousResults!==report.generated_at && !$('#workspace').hidden;
+  previousResults=report?.generated_at;
+  const basis = state.rankingPreview?.legacyStats ? {search_stats:state.rankingPreview.legacyStats} : report;
+  renderDiscovery(basis);
+  renderRecommendationBasis(basis);
   const target=$('#candidates');
   const open = new Set([...target.querySelectorAll('.candidate-details[open]')].map(item=>item.dataset.target));
   const minimum = state.settings.min_stars;
@@ -1079,6 +1245,11 @@ function renderCandidates(){
     if (status.warning) target.append(el('p','fineprint',status.warning));
   }
   updateSelection();
+  measureDescriptions(target);
+  if (fresh && canMove()) {
+    [...target.querySelectorAll('.candidate')].slice(0,6).forEach((card,i)=>
+      animateChange(card,[{opacity:.15,transform:'translateY(7px)'},{opacity:1,transform:'none'}],245,Math.min(i,4)*34));
+  }
 }
 function diagnosticReport() {
   // A local usage refresh must never replace a dedicated diagnosis.
@@ -1129,10 +1300,13 @@ function renderDiagnosisStatus() {
     run?.status === 'failed' ? diagnosticText(run.error,'诊断未完成，请稍后再试。') : '';
   const status = $('#diagnosis-status');
   displayMessage('#diagnosis-status',message + (message && report ? ' 下方保留上次结果。' : ''));
+  showActivity(status,running ? run.stage==='saving' ? 'saving' : run.stage==='prepare' ? 'reading' : 'comparing'
+    : run?.status==='failed' ? 'error' : null);
   status.classList.toggle('error',run?.status === 'failed');
   status.classList.toggle('running',running);
   const buttonText = running ? '诊断中…' : report && !skipped && last === next ? '重新诊断' : '生成诊断';
-  if (button.textContent !== buttonText) button.textContent = buttonText;
+  if (running || run?.status==='failed') setMotion(button,null);
+  statusText(button,buttonText);
   tip.tabIndex = button.disabled ? 0 : -1;
   tip.setAttribute('aria-label',buttonText);
   const summary = '分析近 14 天内最多 30 个会话。';
@@ -1199,7 +1373,8 @@ function renderEfficiency() {
       field.setAttribute('aria-label','优化提示词');
       field.rows = 5;
       field.hidden = status.hidden = true;
-      button.onclick = () => copyPrompt(prompt,field,status);
+      setMotion(button,'copy');
+      button.onclick = () => copyPrompt(prompt,field,status,button);
       button.setAttribute('aria-label','复制优化提示词 · '+item.title);
       explain(button,'optimize','复制针对这项重复操作的改进建议。粘贴到 Codex 并发送后，才会交给它处理。');
       heading.append(button);
@@ -1256,7 +1431,7 @@ async function readInstalled(refresh) {
     if (!data.refreshing && !data.error) {
       // An earlier snapshot may predate the scan. Pick up new recommendation exclusions.
       if (snapshotRequest) await snapshotRequest;
-      await snapshot();
+      return await snapshot();
     }
   } catch {
     installed = {...installed, error:true, refreshing:false};
@@ -1336,7 +1511,7 @@ function renderUpdateProgress() {
   const pause = $('#pause-updates');
   const check = $('#check-updates');
   const jobId = state.updateJob || nonempty(progress?.run_id);
-  check.textContent = moving ? '检查中…' : resume ? '继续检查' : '检查更新';
+  statusText(check,moving ? '检查中…' : resume ? '继续检查' : '检查更新');
   pause.hidden = !moving || !jobId;
   check.hidden = !pause.hidden || Boolean(updateRetry);
   $('#stop-update-retry').hidden = !updateRetry;
@@ -1351,8 +1526,12 @@ function renderUpdateProgress() {
     (coverage?.managed ? '另有 ' + coverage.managed + ' 项随所属插件管理。' : '');
   const details = $('#update-progress');
   details.hidden = !moving && !resume;
-  if (details.hidden) return;
   const line = $('#update-progress-label');
+  if (details.hidden) {
+    setMotion(line,null);
+    return;
+  }
+  showActivity(line,moving ? (state.pauseRequested ? 'waiting' : 'updating') : limit ? 'waiting' : 'paused');
   const meter = $('#update-meter');
   const valid = tokenCount(progress.total) && progress.total > 0 && tokenCount(progress.done);
   if (valid) {
@@ -1360,11 +1539,11 @@ function renderUpdateProgress() {
     meter.value = Math.min(progress.done,progress.total);
   } else meter.removeAttribute('value');
   const retry = githubTime(progress.retry_at);
-  line.textContent = (moving ? '检查更新中' : limit ? 'GitHub 请求受限' : '已暂停')
+  statusText(line,(moving ? '检查更新中' : limit ? 'GitHub 请求受限' : '已暂停')
     + (valid ? ' · ' + progress.done + ' / ' + progress.total : '')
     + (updateRetry?.scans ? ' · 扫描结束后自动续查，离开本页即取消'
       : updateRetry ? ' · ' + retry + ' 自动续查，离开本页即取消'
-      : limit && retry && progress.retry_at*1000 > Date.now() ? ' · ' + retry + ' 后可继续' : '');
+      : limit && retry && progress.retry_at*1000 > Date.now() ? ' · ' + retry + ' 后可继续' : ''));
 }
 
 $('#pause-updates').onclick = async () => {
@@ -1391,7 +1570,8 @@ function updateInstalledControls() {
   const busy = Boolean(installedReading || installed?.refreshing);
   button.disabled = busy || !state.connected || state.busy || updateRunning();
   renderUpdateProgress();
-  button.textContent = busy ? '扫描中…' : '重新扫描';
+  statusText(button,busy ? '扫描中…' : '重新扫描');
+  showActivity(button,busy ? 'searching' : null);
 }
 
 function installedTools() {
@@ -1441,6 +1621,7 @@ function updatePromptState() {
   selectAll.indeterminate = count > 0 && count < updateChoices.size;
   $('#update-selection-count').textContent = count ? '已选 ' + count + ' 项' : '';
   $('#copy-updates').disabled = !count;
+  resetCopy($('#copy-updates'));
   $('#update-copy-result').hidden = true;
   $('#update-prompt').hidden = true;
   $('#update-prompt').value = '';
@@ -1460,7 +1641,7 @@ $('#copy-updates').onclick = () => {
     '逐项审查更新说明、脚本和差异，先备份本地文件与配置并保留回滚途径，再按已确认的安装方式更新。保留本地修改、设置和历史，严禁盲目覆盖。存在冲突、需管理员权限、付费或中断会话时先向我确认。',
     '不要输出或上传密钥。完成后逐项验证可用性，并报告更新前后版本、跳过原因及是否需要重启。'
   ].join('\n');
-  return copyPrompt(prompt, $('#update-prompt'), $('#update-copy-result'));
+  return copyPrompt(prompt, $('#update-prompt'), $('#update-copy-result'), $('#copy-updates'));
 };
 
 function renderUpdates() {
@@ -1749,6 +1930,7 @@ function resetApiTest() {
   testRevision++;
   testingApi = false;
   displayMessage('#api-test-status','');
+  setMotion($('#api-test-status'),null);
   delete $('#api-test-status').dataset.result;
 }
 function updateApiTest() {
@@ -1771,6 +1953,7 @@ async function testApiConnection() {
   testingApi = true;
   status.dataset.result = 'testing';
   displayMessage('#api-test-status','正在验证密钥并读取模型列表，不调用模型…');
+  setMotion(status,'checking');
   updateApiTest();
   try {
     // The backend uses the saved or environment key. No draft or other credentials cross this boundary.
@@ -1782,10 +1965,12 @@ async function testApiConnection() {
     const details = requestDetails(result.ok ? {route:result.route, attempts:result.attempts} : result);
     if (Number.isSafeInteger(result.elapsed_ms) && result.elapsed_ms >= 0) details.push(result.elapsed_ms + ' 毫秒');
     displayMessage('#api-test-status',[message, details.join(' · ')].filter(Boolean).join(' '));
+    setMotion(status,result.ok ? 'done' : 'error');
   } catch {
     if (request !== testRevision) return;
     status.dataset.result = 'failed';
     displayMessage('#api-test-status','测试未完成，请重试。若本地服务仍是旧版，请更新插件后重新打开工具雷达。');
+    setMotion(status,'error');
   } finally {
     if (request === testRevision) {
       testingApi = false;
@@ -1900,7 +2085,8 @@ function updateGithubControls() {
   $('#github-token-state').textContent = github.remove ? '待移除' : github.saved ? '已在本机保存' : '未保存';
   input.placeholder = github.saved ? '输入新令牌可替换' : '输入个人访问令牌';
   refresh.disabled = blocked || Boolean(snapshotRequest);
-  refresh.textContent = github.busy === 'quota' ? '查询中…' : '刷新额度';
+  statusText(refresh,github.busy === 'quota' ? '查询中…' : '刷新额度');
+  showActivity(refresh,github.busy === 'quota' ? 'syncing' : null);
   refresh.setAttribute('aria-busy',String(github.busy === 'quota'));
 }
 
@@ -1997,7 +2183,7 @@ function renderNextMode() {
   const changedRange = report && lastDays !== settings.work_days;
   const same = label === lastLabel && !missing && !changedRange;
   const last = $('#last-recommend-mode');
-  last.textContent = report ? (report.search_stats?.ranking_fallback ? '上次尝试：' : '上一份推荐：') + lastLabel + (changedRange ? ' · 近 ' + lastDays + ' 天' : '') : '';
+  last.textContent = report ? '上一份推荐：' + lastLabel + (changedRange ? ' · 近 ' + lastDays + ' 天' : '') : '';
   next.title = (same ? '上次和下次生成：' : '下次生成：') + label + cost;
   next.textContent = missing ? '请在设置中填写 OpenAI API Key。'
     : (provider === 'openai' ? 'OpenAI API' : provider === 'codex' ? 'Codex 账号' : '本地规则') +
@@ -2198,7 +2384,7 @@ function render() {
 function displayMessage(selector, text) {
   const box = $(selector);
   box.hidden = !text;
-  if (box.textContent !== text) box.textContent = text;
+  statusText(box,text);
 }
 
 function isRecord(value) {
@@ -2233,10 +2419,13 @@ function acceptSnapshot(data, readRevision = interestRevision) {
     reports[key] = {...report, [field]: report[field].filter(isRecord)};
   }
 
+  const previousLegacy = state.rankingPreview?.legacyStats;
+  reports.recommend = separatePreview(reports.recommend, data.ranking_preview);
   // A failed settings read must not let the form write back its defaults.
   const previousMinimum = state.settings.min_stars;
   const dismissedChanged = Array.isArray(data.dismissed_repos) && acceptDismissed(data.dismissed_repos);
   const settings = data.settings;
+  $('#notify-recommendations').closest('.setting-row').hidden = data.notification_supported === false;
   if (!data.scheduler?.setup_updates) updateSetup = '';
   state.codexModels = Array.isArray(data.codex_models) ? data.codex_models.filter(validModel) : [];
   state.effortOptions = isRecord(data.effort_options) ? data.effort_options : {};
@@ -2261,7 +2450,9 @@ function acceptSnapshot(data, readRevision = interestRevision) {
   state.installedVersion = releaseVersion(data.scheduler?.active_version);
   // Avoid replacing hundreds of list rows on an unchanged background read.
   const installedChanged = acceptInstalled(data.installed || {items:[],error:true});
-  const changed = !lastRead || dismissedChanged || previousMinimum !== state.settings.min_stars || JSON.stringify(reports) !== JSON.stringify(state.reports);
+  const changed = !lastRead || dismissedChanged || previousMinimum !== state.settings.min_stars ||
+    JSON.stringify(state.rankingPreview?.legacyStats) !== JSON.stringify(previousLegacy) ||
+    JSON.stringify(reports) !== JSON.stringify(state.reports);
   state.reports = reports;
   acceptRecommendationRun(data);
   state.diagnosisRun = isRecord(data.diagnosis_run) ? data.diagnosis_run : null;
@@ -2272,6 +2463,7 @@ function acceptSnapshot(data, readRevision = interestRevision) {
     if (installedChanged || staleChanged) { renderInventory(); renderUpdates(); }
     renderSettings();
   }
+  if (data.notification_supported !== false) rememberDisplayedRun(data.scheduler?.last_runs?.recommend);
   lastRead = Date.now();
   if (!$('#workspace').hidden || !$('[data-panel="settings"]').hidden) void loadModels();
 }
@@ -2403,14 +2595,19 @@ document.addEventListener('visibilitychange', () => {
 });
 
 $('#refresh').onclick = async () => {
+  const button=$('#refresh');
   const label = $('#refresh span');
   label.textContent = '刷新中…';
+  setMotion(button,'syncing');
+  let ok=false;
   try {
-    if (!$('#installed').hidden && state.connected) await readInstalled(true);
-    else if (await snapshot()) notice('页面已刷新。');
+    if (!$('#installed').hidden && state.connected) ok=await readInstalled(true);
+    else if ((ok=await snapshot())) notice('页面已刷新。');
     else notice('');
   } finally {
     label.textContent = '刷新页面';
+    setMotion(button,null);
+    if (ok) flashMotion(button,'done',1050);
   }
 };
 
@@ -2439,7 +2636,7 @@ async function waitForJob(id, action) {
       if (job.status === 'failed' || job.status === 'partial') return job;
       if (job.stage || job.preview || state.recommendationRun?.preview) {
         state.recommendationRun = {status:'running', stage:job.stage || state.recommendationRun?.stage,
-          preview:job.preview};
+          activity:job.activity,preview:job.preview};
         renderRecommendationRun();
         recommendationHelp();
       }
@@ -2473,7 +2670,7 @@ async function run(action, query, resume = false, nextBatch = false) {
     inventory: '正在扫描本地工具…',
     discover: '正在搜索 GitHub…',
     updates: '正在检查工具更新…',
-  }[action]);
+  }[action],false,({context:'reading',inventory:'searching',discover:'searching',updates:'updating'})[action]);
   try {
     let response = await call('radar_run', {action, ...(query ? {query} : {}), ...(token ? {resume_id:token} : {}),
       ...(nextBatch ? {next_batch:true} : {})});
@@ -2482,6 +2679,7 @@ async function run(action, query, resume = false, nextBatch = false) {
     if (queuedAction === 'updates' && response.job_id) {
       state.updateJob = response.job_id;
       state.updateProgress = {status:'running'};
+      if (!$('#installed').hidden) notice('');
       renderUpdateProgress();
     }
     if (response.job_id) response = await waitForJob(response.job_id, queuedAction);
@@ -2510,7 +2708,9 @@ async function run(action, query, resume = false, nextBatch = false) {
       const status = response.update_progress?.status || state.updateProgress?.status || response.status;
       if (status === 'paused' || status === 'limited') {
         if (ownCheck && response.update_progress) scheduleUpdateRetry(response.update_progress,generation);
-        notice(status === 'paused' ? '已暂停，下次检查将从这里继续。' : 'GitHub 请求受限，已保留检查进度。');
+        if ($('#installed').hidden || $('#update-progress').hidden) {
+          notice(status === 'paused' ? '已暂停，下次检查将从这里继续。' : 'GitHub 请求受限，已保留检查进度。',false,status==='paused'?'paused':'waiting');
+        } else notice('');
         return;
       }
     }
@@ -2518,11 +2718,17 @@ async function run(action, query, resume = false, nextBatch = false) {
       notice('这批没有合适的新项目，已保留上一批推荐。');
       return;
     }
-    state.reports = {...state.reports, [completed]: report};
+    state.reports = {...state.reports, [completed]: completed === 'recommend' ?
+      separatePreview(report,response.ranking_preview) : report};
     render();
+    if (completed === 'recommend' && response.job_id) rememberDisplayedRun({...response, run_id:response.job_id});
     if (completed !== action) notice('之前的任务已完成，请重新发起本次检查。');
-    else if (completed === 'context') notice('常用 Skills 统计已更新。');
-    else if (!recommending && !diagnosing) notice('本次检查已完成。结果保存在本机。');
+    else if (completed === 'context') notice('常用 Skills 统计已更新。',false,'done');
+    else if (!recommending && !diagnosing) notice('本次检查已完成。结果保存在本机。',false,'done');
+    else if (!report.partial_error && !report.search_stats?.ranking_fallback &&
+             (diagnosing || Array.isArray(report.candidates))) {
+      flashMotion($(diagnosing?'#refresh-efficiency':'#recommend'),'done',1400);
+    }
   } catch (error) {
     // A transport failure does not prove that a recommendation has stopped.
     if (recommending) state.recommendationRun = previous;
@@ -2583,14 +2789,21 @@ $('#open-updates').onclick = () => {
   renderUpdates();
   $('#update-filter').focus();
 };
+let notificationDraft;
 function renderSaveStatus() {
+  const notify = notificationDraft ?? state.settings.notify_recommendations;
+  $('#notify-recommendations').checked = notify === true;
+  $('#notify-recommendations-label').textContent = notify === true ? '开启' : '关闭';
   const label = $('#settings-status');
-  label.textContent = !state.settingsLoaded ? '尚未读取设置'
+  statusText(label,!state.settingsLoaded ? '尚未读取设置'
     : state.saving || interestSaving ? '正在保存…'
     : interestFailed ? '长期关注方向未保存'
     : saveFailed ? '设置未保存，请重试'
-    : validationMessage || (state.settingsDirty ? '等待自动保存…' : editRevision || interestRevision ? '已自动保存' : '更改自动保存');
+    : validationMessage || (state.settingsDirty ? '等待自动保存…' : editRevision || interestRevision ? '已自动保存' : '更改自动保存'));
   label.classList.toggle('error', Boolean(validationMessage || saveFailed || interestFailed));
+  showActivity(label,!state.settingsLoaded ? null : state.saving || interestSaving ? 'saving'
+    : label.classList.contains('error') ? 'error' : state.settingsDirty ? 'waiting'
+    : (editRevision || interestRevision) ? 'done' : null);
   $('#retry-workspace').hidden = $('#retry-settings').hidden = !saveFailed;
   const warning = saveFailed ? '更改未保存，重试后再生成推荐。'
     : validationMessage || (interestFailed ? '长期关注方向未保存，请到「设置」中展开重试。' : '');
@@ -2598,6 +2811,8 @@ function renderSaveStatus() {
   displayMessage('#unsaved-settings', warning);
   displayMessage('#workspace-status', !state.settingsLoaded || warning ? ''
     : state.saving ? '正在保存…' : state.settingsDirty ? '等待保存…' : editRevision ? '已自动保存' : '');
+  const local = $('#workspace-status');
+  showActivity(local, local.hidden ? null : state.saving ? 'saving' : state.settingsDirty ? 'waiting' : 'done');
 }
 
 let autoUpdateEdited = false;
@@ -2606,6 +2821,7 @@ function readForm() {
     recommend_hours: Number($('#recommend-hours').value),
     updates_hours: Number($('#updates-hours').value),
     ...(autoUpdateEdited ? {auto_update:$('#auto-update').checked} : {}),
+    ...(notificationDraft === undefined ? {} : {notify_recommendations: notificationDraft}),
     use_codex_model: $('#use-codex-model').checked,
     recommendation_count: $('#recommendation-count').valueAsNumber,
     min_stars: $('#min-stars').valueAsNumber,
@@ -2660,6 +2876,7 @@ async function saveSettings(withKey = false) {
   const values = readForm();
   const changed = Object.keys(values).some(field => values[field] !== state.settings[field]);
   if (!withKey && !changed && !saveFailed) {
+    notificationDraft = undefined;
     state.settingsDirty = Boolean(validationMessage);
     renderSaveStatus();
     updateControls();
@@ -2684,6 +2901,7 @@ async function saveSettings(withKey = false) {
     if (key) values.api_key_encrypted = await encryptKey(key);
     const response = await call('radar_settings', values);
     if (!isRecord(response.settings) || (key && response.api_key_source !== 'saved')
+      || ('notify_recommendations' in values && response.settings.notify_recommendations !== values.notify_recommendations)
       || (values.remove_api_key && !['env','none'].includes(response.api_key_source))) {
       throw new Error('未收到保存确认');
     }
@@ -2697,6 +2915,7 @@ async function saveSettings(withKey = false) {
     acceptRecommendationRun(response, true);
     const previousMinimum = state.settings.min_stars;
     state.settings = normalizeSettings(response.settings);
+    if (notificationDraft === values.notify_recommendations) notificationDraft = undefined;
     if (!autoUpdateEdited) $('#auto-update').checked = state.settings.auto_update === true;
     if (state.settings.auto_update === $('#auto-update').checked) autoUpdateEdited = false;
     // Never acknowledge one half of a pair when the other changed during this request.
@@ -2745,6 +2964,7 @@ for (const input of document.querySelectorAll('#settings-form select, #settings-
     state.settingsDirty = true;
     validationMessage = '';
     if (input.id === 'auto-update') {updateSetup = ''; autoUpdateEdited = true; renderVersionUpdate();}
+    if (input.id === 'notify-recommendations') notificationDraft = input.checked;
     if (input.id === 'model-provider' || input.id === 'use-codex-model') {
       if (catalogBusy) apiRequested = false;
       catalogRequest++;

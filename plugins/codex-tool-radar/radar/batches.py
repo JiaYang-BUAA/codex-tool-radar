@@ -5,6 +5,7 @@ import hashlib
 import json
 import time
 from . import retry
+from .github import brief, is_noise
 from .key_store import _dpapi
 from .model_config import ModelError, planning_options
 from .state import read_json, atomic_json
@@ -141,10 +142,13 @@ def stage(discovery, ident, settings, plan=None, *, at=None):
             repo = item['repo']
             key = repo['full_name'].lower()
             if (key in seen or discovery.entries[key]['stage'] != 'queued' or repo.get('private') is not False
-                    or repo.get('visibility','public') != 'public' or repo.get('archived') or repo.get('disabled')):
+                    or repo.get('visibility','public') != 'public' or repo.get('archived') or repo.get('disabled')
+                    or is_noise(repo.get('description'))):
                 continue
             seen.add(key)
-            rows.append(dict(repo={k:repo[k] for k in FIELDS if k in repo}, queries=item['queries'],
+            public = {k:repo[k] for k in FIELDS if k in repo}
+            public['description'] = brief(repo.get('description'))
+            rows.append(dict(repo=public, queries=item['queries'],
                              channels=item['channels'], pain=item['pain'], trend=item['trend']))
         header = dict(id=ident, at=at if at is not None else time.time(), scope=_scope(discovery.state,settings))
         rows = rows[:450]
@@ -190,7 +194,7 @@ def take(discovery, batch):
         stars = repo.get('stargazers_count')
         if (key in discovery.entries or key in discovery.blocked or key in discovery.installed
                 or repo.get('private') is not False or repo.get('visibility','public')!='public'
-                or repo.get('archived') or repo.get('disabled')
+                or repo.get('archived') or repo.get('disabled') or is_noise(repo.get('description'))
                 or (type(stars) is int and stars < result['min_stars'])):
             continue
         discovery.entries[key] = dict(repo=name,channels=item['channels'],queries=item['queries'],
@@ -209,8 +213,8 @@ def refresh_public(github, item, minimum):
     if (not isinstance(repo,dict) or str(repo.get('full_name','')).lower() != name.lower()
             or repo.get('private') is not False or repo.get('visibility','public') != 'public'
             or repo.get('archived') or repo.get('disabled') or type(repo.get('stargazers_count')) is not int
-            or repo['stargazers_count'] < minimum):
+            or repo['stargazers_count'] < minimum or is_noise(repo.get('description'))):
         return None
     if hasattr(github,'mark_public'):
         github.mark_public(name,repo.get('pushed_at'))
-    return repo
+    return dict(repo, description=brief(repo.get('description')))

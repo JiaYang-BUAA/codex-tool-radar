@@ -27,7 +27,7 @@ def valid_id(value):
 def _fingerprint(state, settings, *, planning=False):
     # Do not hash changing work titles. Re-read them on retry. A new "shown"
     # record (the partial result) is not a user change to the recommendation policy.
-    prefs = {k:v for k,v in settings.items() if k not in ('updates_hours','recommend_hours','auto_update')}
+    prefs = {k:v for k,v in settings.items() if k not in ('updates_hours','recommend_hours','auto_update','notify_recommendations')}
     if planning:
         # The plan cache also binds the full redacted prompt, schema and actual analysis model.
         prefs = {k:prefs.get(k) for k in ('model_provider','work_days','use_codex_model')}
@@ -61,15 +61,23 @@ def _load(state, settings, ident):
     return None
 
 
-def progress(state, ident):
+def _progress_view(state, ident):
+    """Read both fields atomically. Display activity never changes the retry stage."""
     if valid_id(ident):
         try:
             data = read_json(state/PROGRESS, {}, max_bytes=2048)
             if data.get('id') == ident and data.get('stage') in STAGES:
-                return data['stage']
+                view = {'stage':data['stage']}
+                if data['stage'] in ('search','extra_search') and data.get('activity') == 'reading':
+                    view['activity'] = 'reading'
+                return view
         except (ValueError, OSError):
             pass
-    return 'prepare'
+    return {'stage':'prepare'}
+
+
+def progress(state, ident):
+    return _progress_view(state, ident)['stage']
 
 
 def status(state, run, settings):
@@ -87,7 +95,7 @@ def status(state, run, settings):
     ident = run.get('run_id')
     code = run.get('error_code')
     if view['status'] == 'running':
-        view['stage'] = progress(state, ident)
+        view.update(_progress_view(state, ident))
         if view['stage'] in ('ranking','extra_ranking'):
             preview = read_preview(state, ident, view['stage'])
             if preview:
@@ -95,6 +103,7 @@ def status(state, run, settings):
         start = view.get('started_at')
         if not start or not -60 <= (datetime.now(timezone.utc)-datetime.fromisoformat(start)).total_seconds() <= STALE_AFTER:
             view.pop('preview',None)
+            view.pop('activity',None)
             view.update(status='failed', error='上次推荐长时间没有完成记录，进程可能已中断。')
     elif run.get('stage') in STAGES:
         view['stage'] = run['stage']
@@ -202,9 +211,12 @@ class Attempt:
             clear(state)
         self.stage('prepare')
 
-    def stage(self, stage):
+    def stage(self, stage, *, activity=None):
+        progress = {'id':self.ident, 'stage':stage}
+        if activity == 'reading' and stage in ('search','extra_search'):
+            progress['activity'] = activity
         try:
-            atomic_json(self.state/PROGRESS, {'id':self.ident,'stage':stage}, backup=False)
+            atomic_json(self.state/PROGRESS, progress, backup=False)
         except OSError:
             pass  # A display-only failure must not interrupt an in-flight model call.
 
@@ -249,28 +261,42 @@ def _protected_read(path):
     return {}
 
 
-def publish_preview(attempt, stage, pending):
-    # Do not expose task text, titles, model output, raw READMEs or arbitrary URLs.
+def preview_rows(candidates, limit=8):
+    """Use the same allowlist for live, failed and legacy previews. No work text or README."""
     from .identity import repository_key
+    from .github import brief, is_noise
     rows = []
-    for candidate in list(pending.values())[:8]:
-        name = candidate.get('full_name')
-        if not repository_key(name):
+    for candidate in candidates:
+        if len(rows) >= limit:
+            break
+        if not isinstance(candidate, dict):
             continue
-        desc = str(candidate.get('description') or candidate.get('skill_description') or '')[:220]
+        name = candidate.get('full_name')
+        fields = ('description', 'skill_description', 'project_description')
+        if not repository_key(name) or any(is_noise(candidate.get(k)) for k in fields):
+            continue
+        desc = brief(next((candidate[k] for k in fields if candidate.get(k)), ''), 220)
         if re.search(r'(?i)sk-|gh[pousr]_|github_pat_|[a-z]:[\\/]',desc):
             desc = ''
-        rows.append(dict(full_name=name, project_name=str(candidate.get('project_name') or name)[:100],
-                         project_description=desc,stargazers_count=candidate.get('stargazers_count'),
+        stars = candidate.get('stargazers_count')
+        rows.append(dict(full_name=name, project_name=brief(candidate.get('project_name'), 100) or name.split('/')[1],
+                         project_description=desc, stargazers_count=stars if type(stars) is int and stars>=0 else None,
                          project_url='https://github.com/'+name))
+    return rows
+
+
+def publish_preview(attempt, stage, pending, *, evaluated=0, verified=None):
+    rows = preview_rows(pending.values())
     _protected_write(attempt.state/'candidate-preview.json',dict(id=attempt.ident,stage=stage,
-                     at=time.time(),candidates=rows,total=len(pending)))
+                     at=time.time(),candidates=rows,total=len(pending),evaluated=evaluated,
+                     verified=verified if verified is not None else len(pending)))
 
 
 def read_preview(state, ident, stage):
     view = _protected_read(state/'candidate-preview.json')
     if valid_id(ident) and view.get('id') == ident and view.get('stage') == stage and view.get('candidates'):
-        return dict(candidates=view['candidates'],total=view['total'])
+        return dict(candidates=preview_rows(view['candidates']),total=view['total'],
+                    evaluated=view.get('evaluated',0),verified=view.get('verified',view['total']))
 
 
 def rank_key(attempt, prompt, schema, instructions):
@@ -286,8 +312,19 @@ def cached_ranking(state, key):
         entry = _protected_read(state/'last-ranking.json')
         if entry.get('key') == key and isinstance(entry.get('choice'),dict):
             return entry['choice']
+        prior = entry.get('prior')
+        if (isinstance(prior,dict) and prior.get('key') == key and isinstance(prior.get('choice'),dict)
+                and type(prior.get('at')) in (int,float) and 0 <= time.time() - prior['at'] < TTL):
+            return prior['choice']
 
 
 def save_ranking(state, key, decision):
     if key:
-        _protected_write(state/'last-ranking.json',dict(key=key,at=time.time(),choice=decision))
+        # Retain at most two exact decisions, each with its own expiry. A second
+        # batch must not evict the first and cause two paid calls on an identical run.
+        path = state/'last-ranking.json'
+        old = _protected_read(path)
+        entry = dict(key=key,at=time.time(),choice=decision)
+        if old and old.get('key') != key:
+            entry['prior'] = {k:old.get(k) for k in ('key','at','choice')}
+        _protected_write(path,entry)

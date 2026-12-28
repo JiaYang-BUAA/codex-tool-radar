@@ -93,6 +93,7 @@ Recommendations and workflow reviews share the main model, reasoning effort and 
 | GitHub token | Optional. An existing GitHub CLI sign-in or anonymous public access also works. |
 | Repeated recommendations | Smart mode favors new projects when relevance is similar. |
 | Scheduled recommendations and third-party checks | Both off. Set the intervals independently. Workflow reviews always run manually. |
+| Recommendation notifications | On by default on Windows. Manual and scheduled runs send a silent alert unless the active dashboard has already shown the result. |
 | Tool Radar updates | Enabled on the first dashboard visit for new Windows users. Checks for stable releases every 24 hours. |
 
 [![Settings for AI analysis, quota source, GitHub access, recurring checks and self-updates](docs/images/settings.png)](docs/images/settings.png)

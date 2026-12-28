@@ -245,7 +245,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_real_scheduled_worker_offline(self):
         root=Path(__file__).resolve().parents[1]
-        save_settings(self.home,root,7*24,0,configure=lambda *a:{},work_days=21,repeat_days=90,use_codex_model=False)
+        save_settings(self.home,root,7*24,0,configure=lambda *a:{},work_days=21,repeat_days=90,use_codex_model=False,notify_recommendations=False)
         self.assertEqual(tick(self.home,root)['actions'][0]['status'],'completed')
         d=json.loads((self.state/'reports/recommend.json').read_text(encoding='utf8'))
         self.assertEqual((21,90),(d['work_days'],d['repeat_days']))

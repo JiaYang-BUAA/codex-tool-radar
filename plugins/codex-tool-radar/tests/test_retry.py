@@ -1,6 +1,7 @@
 """End-to-end synthetic recommendation attempts. No model or repository network I/O."""
 import base64
 import contextlib
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -52,6 +53,7 @@ class Attempts(unittest.TestCase):
         def start(p):
             self.addCleanup(p.stop)
             return p.start()
+        start(patch('radar.scheduler._queue_notice'))
         start(patch.dict(os.environ, {'TOOL_RADAR_OPENAI_API_KEY':'sk-test-only'}))
         start(patch('radar.model_recommend.scan', return_value={'items':[]}))
         start(patch('radar.model_recommend.recent_work', return_value={}))
@@ -109,11 +111,13 @@ class Attempts(unittest.TestCase):
         result = self.execute(token)
         self.assertEqual(code,result['partial_error'])
         self.assertTrue(result['search_stats']['ranking_fallback'])
-        self.assertTrue(result['candidates'])
+        self.assertFalse(result['candidates'])
+        self.assertTrue(result['preview_candidates'])
         self.assertNotIn('readme_excerpt', json.dumps(result))
         self.assertNotIn('private-planning-detail', json.dumps(result))
         snapshot = self.server.snapshot()
-        self.assertTrue(snapshot['reports']['recommend']['search_stats']['ranking_fallback'])
+        self.assertEqual(snapshot['reports']['recommend']['candidates'][0]['full_name'],'old/item')
+        self.assertEqual(snapshot['ranking_preview']['candidates'],result['preview_candidates'])
         self.assertEqual(self.old,read_json(self.report,{}))
         self.assertNotIn('org/test',rec_history.history(self.state))
         self.assertEqual(snapshot['recommendation_run']['status'],'partial')
@@ -223,7 +227,8 @@ class Attempts(unittest.TestCase):
             github.get.side_effect = self.get
             github.quota_status.return_value = {'cache_hits':1}
             token = self.preview('api_network')['resume_id']
-            self.assertEqual(1, self.server.snapshot()['reports']['recommend']['search_stats']['github_cache_hits'])
+            self.assertEqual(1, read_json(self.report.parent/'ranking-preview.json',{})['search_stats']['github_cache_hits'])
+            self.assertEqual(self.old,read_json(self.report,{}))
             github.quota_status.return_value = {'cache_hits':0}
             report = self.execute(token)
             self.assertEqual(1, report['search_stats']['github_cache_hits'])
@@ -240,6 +245,8 @@ class Attempts(unittest.TestCase):
         self.searches = [['first','second'],['third']]
         result = self.execute()
         self.assertEqual('org/first',result['candidates'][0]['full_name'])
+        self.assertEqual(read_json(self.report,{}),self.old)
+        self.assertNotIn('org/first',rec_history.history(self.state))
         run = self.current()
         self.assertEqual(('partial','extra_ranking','ranking'),(run['status'],run['stage'],run['resume_stage']))
         failure = self.server.snapshot()['recommendation_failures'][0]
@@ -253,17 +260,135 @@ class Attempts(unittest.TestCase):
         for name in ('org/first','org/third'):
             self.assertEqual(1,rec_history.history(self.state)[name]['times_recommended'])
 
+    def test_reading_is_one_signal_per_verified_batch_and_never_a_retry_stage(self):
+        atomic_json(self.state/'settings.json',load_settings(self.home)|{'recommendation_count':2})
+        self.answers = [plan(True),selected('first'),selected('third')]
+        self.searches = [['first','second'],['third']]
+        signals = []
+        def get(path):
+            current = self.server.recommendation_status()
+            signals.append((current['stage'],current.get('activity')))
+            return self.get(path)
+        with patch('radar.model_recommend.GitHub') as client, patch.object(retry, 'atomic_json', wraps=atomic_json) as writes:
+            client.return_value.get.side_effect = get
+            self.execute()
+        self.assertEqual(signals, [('search',None),('search','reading'),('search','reading'),
+                                   ('extra_search',None),('extra_search','reading')])
+        signals = [call.args[1]['stage'] for call in writes.call_args_list
+                   if call.args[0].name == retry.PROGRESS and call.args[1].get('activity') == 'reading']
+        self.assertEqual(signals,['search','extra_search'])
+        self.assertNotIn('activity',read_json(self.state/retry.PROGRESS,{}))
+        self.assertNotIn('activity',self.current())
+        self.assertEqual(self.fake_hosts,['plan','rank','rank'])
+
+    def test_reading_projection_is_scoped_and_rejects_stale_or_corrupt_activity(self):
+        ident = 'a'*32
+        live = dict(status='running',run_id=ident,started_at=datetime.now(timezone.utc).isoformat())
+        atomic_json(self.state/'schedule-runs.json',{'recommend':live})
+        self.server.jobs[ident] = dict(status='running',action='recommend')
+        record = dict(id=ident,stage='search',activity='reading',other='private')
+        path = self.state/retry.PROGRESS
+        atomic_json(path,record,backup=False)
+        self.assertEqual(retry.progress(self.state,ident),'search')
+        self.assertEqual(self.server.snapshot()['recommendation_run']['activity'],'reading')
+        self.assertEqual(self.server.job(ident)['activity'],'reading')
+        self.assertNotIn('private',str(self.server.job(ident)))
+        for changed in [dict(status='failed'),dict(status='completed'),dict(status='partial'),
+                        dict(started_at='2001-01-01T00:00:00+00:00')]:
+            self.assertNotIn('activity',retry.status(self.state,live|changed,None))
+        for corrupt in [dict(id='b'*32),dict(activity='private'),dict(activity=['reading']),
+                        dict(stage='ranking'),dict(stage='unknown')]:
+            atomic_json(path,record|corrupt,backup=False)
+            self.assertNotIn('activity',self.server.job(ident))
+        path.write_bytes(b'not json')
+        self.assertEqual(self.server.job(ident)['stage'],'prepare')
+        self.assertNotIn('activity',self.server.job(ident))
+
+    def test_no_reading_activity_for_empty_search(self):
+        self.answers = [plan()]
+        self.searches = [[]]
+        with patch.object(retry,'atomic_json', wraps=atomic_json) as writes:
+            self.execute()
+        self.assertFalse(any('activity' in c.args[1] for c in writes.call_args_list))
+
+    def test_large_shortlist_disconnect_preserves_progress_then_only_ranks_remaining(self):
+        atomic_json(self.state/'settings.json',load_settings(self.home)|{'recommendation_count':10})
+        self.searches = [[f'tool{i}' for i in range(40)]]
+        problem = ModelError('api_network')
+        problem.network = dict(route='system', phase='receive', attempts=1)
+        self.answers = [plan(),selected('tool0'),problem,selected('tool20')]
+        payloads, limits = [], []
+        def capture(prompt, schema, *args, **kwargs):
+            if 'selected' in schema['properties']:
+                payloads.append(json.loads(prompt.split('DATA=',1)[1]))
+                limits.append(schema['properties']['selected']['maxItems'])
+            return self.model(prompt,schema,*args,**kwargs)
+        with patch('radar.model_recommend._run_api', side_effect=capture):
+            result = self.execute()
+            self.assertEqual(result['partial_error'], 'api_network')
+            snap = self.server.snapshot()
+            self.assertEqual(len(snap['usage_runs'][0]['calls']),3)
+            self.assertEqual(snap['ranking_preview']['evaluated'],20)
+            self.assertEqual(snap['ranking_preview']['verified'],40)
+            self.assertEqual(read_json(self.report,{}), self.old)
+            self.assertNotIn('org/tool0',rec_history.history(self.state))
+            before = self.github_calls.copy()
+            completed = self.execute(snap['recommendation_run']['resume_id'])
+        self.assertEqual(before,self.github_calls)
+        self.assertEqual(limits,[5,9,9])
+        self.assertEqual([len(d['candidates']) for d in payloads], [20,20,20])
+        self.assertEqual(payloads[1]['candidates'],payloads[2]['candidates'])
+        self.assertEqual(payloads[2]['already_selected'],['org/tool0'])
+        self.assertEqual(completed['search_stats']['evaluated'],40)
+        self.assertEqual([row['full_name'] for row in completed['candidates']],['org/tool0','org/tool20'])
+        self.assertIsNone(self.server.snapshot()['ranking_preview'])
+        self.assertEqual(rec_history.history(self.state)['org/tool0']['times_recommended'],1)
+        self.assertEqual(self.fake_hosts,['plan','rank','rank','rank'])
+
+    def test_legacy_checkpoint_cannot_resubmit_config_dump(self):
+        self.searches = [['test','config']]
+        self.answers = [plan(),ModelError('api_timeout'),selected('test')]
+        token = self.preview('api_timeout')['resume_id']
+        attempt = retry.Attempt(self.state,load_settings(self.home),token,token)
+        record = attempt.previous
+        record['pending']['org/config']['description'] = 'CONFIG_OPTION=y '*10000
+        attempt.save('ranking',record['plan'],**{k:record[k] for k in
+                     ('result','entries','samples','pending','summaries','remaining_time')})
+        attempt.stage('ranking')
+        with patch('radar.model_recommend._run_api',side_effect=self.model) as send:
+            result = self.execute(token)
+        self.assertEqual(send.call_count,1)
+        self.assertNotIn('CONFIG_OPTION',send.call_args.args[0])
+        self.assertNotIn('org/config',send.call_args.args[0])
+        self.assertEqual(result['search_stats']['evaluated'],1)
+        self.assertEqual(result['search_stats']['verified'],1)
+
     def test_failed_supplement_search_reuses_first_selection(self):
         atomic_json(self.state/'settings.json',load_settings(self.home)|{'recommendation_count':2})
         self.answers = [plan(True),selected('first'),selected('third')]
         self.searches = [['first','second'],None,['third']]
         self.execute()
+        self.assertEqual(read_json(self.report,{}),self.old)
         run = self.current()
         self.assertEqual('extra_search',run['resume_stage'])
         self.assertEqual('partial',run['status'])
         result = self.execute(run['resume_id'])
         self.assertEqual(['org/first','org/third'],[c['full_name'] for c in result['candidates']])
         self.assertEqual(['plan','rank','rank'],self.fake_hosts)
+
+    def test_old_checkpoint_without_any_usable_candidate_does_not_replace_last_success(self):
+        self.searches = [['config']]
+        self.answers = [plan(),ModelError('api_network')]
+        token = self.preview('api_network')['resume_id']
+        attempt = retry.Attempt(self.state,load_settings(self.home),token,token)
+        record = attempt.previous
+        record['pending']['org/config']['description'] = 'CONFIG_OPTION=y '*10000
+        attempt.save('ranking',record['plan'],**{k:record[k] for k in
+                     ('result','entries','samples','pending','summaries','remaining_time')})
+        attempt.stage('ranking')
+        self.assertFalse(self.failure('resume_filtered', token)['can_resume'])
+        self.assertEqual(read_json(self.report,{}),self.old)
+        self.assertEqual(self.fake_hosts,['plan','rank'])
 
     def test_interrupted_before_query_assembly_keeps_validated_plan(self):
         self.answers = [plan(), selected('test')]

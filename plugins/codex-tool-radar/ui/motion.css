@@ -1,0 +1,150 @@
+/* The host supplies text colour and spacing. No animated layout properties. */
+svg.radar-motion[data-motion] {
+  display: inline-block;
+  width: var(--motion-size,20px);
+  height: var(--motion-size,20px);
+  flex: none;
+  vertical-align: middle;
+  pointer-events: none;
+  line-height: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.radar-motion > * { transform-box: view-box; transform-origin: center; }
+.radar-motion .rm-breathe { animation: rm-breathe 2.4s ease-in-out infinite; }
+.radar-motion .rm-heart { animation: rm-heart 2.4s ease-in-out -.3s infinite; }
+@keyframes rm-breathe { 0%,100% { transform:scale(.85);opacity:.72 } 50% { transform:scale(1.025);opacity:1 } }
+@keyframes rm-heart { 0%,100% { transform:scale(.72) } 50% { transform:scale(1.13) } }
+
+/* Follow the point through the grid. The reticle holds still once it lands. */
+.radar-motion .rm-lock { transform-origin:14.5px 12px;stroke-width:1.45;animation:rm-lock 3s ease-in-out infinite; }
+.radar-motion .rm-seek { animation:rm-seek 3s ease-in-out infinite; }
+@keyframes rm-seek {
+  0%,14%,86%,100% { transform:translate(0,0) }
+  26% { transform:translate(-10px,-6px) }
+  42% { transform:translate(5px,-6px) }
+  53% { transform:translate(0,0) }
+  65% { transform:translate(-10px,6px) }
+  77% { transform:translate(0,6px) }
+}
+@keyframes rm-lock {
+  0%,10%,95%,100% { opacity:1;transform:scale(1) }
+  15%,81% { opacity:0;transform:scale(.55) }
+  89% { opacity:1;transform:scale(1.13) }
+}
+.radar-motion .rm-read-point { animation:rm-read-point 1.35s ease-in-out infinite; }
+.radar-motion .rm-read-line { stroke-dasharray:100;animation:rm-read-line 1.35s ease-in-out infinite; }
+.radar-motion .rm-read-top { animation:rm-read-top 1.35s ease-in-out infinite; }
+.radar-motion .rm-read-tail { animation:rm-read-tail 1.35s ease-in-out infinite; }
+@keyframes rm-read-point {
+  0% { transform:translateX(-16px);opacity:0 }
+  9%,63% { opacity:1 }
+  62% { transform:translateX(0) }
+  88%,100% { transform:translateY(-5px);opacity:0 }
+}
+@keyframes rm-read-line {
+  0%,4% { stroke-dashoffset:100;opacity:.4 }
+  63%,76% { stroke-dashoffset:0;opacity:1;transform:translateY(0) }
+  100% { stroke-dashoffset:0;opacity:0;transform:translateY(-7px) }
+}
+@keyframes rm-read-top {
+  0%,76% { opacity:.98;transform:translateY(0) }
+  100% { opacity:0;transform:translateY(-4px) }
+}
+@keyframes rm-read-tail {
+  0%,76% { opacity:.35;transform:translateY(0) }
+  100% { opacity:.05;transform:translateY(-7px) }
+}
+
+.radar-motion .rm-gate-left { transform-origin:3px 7px;--rm-angle:18deg; }
+.radar-motion .rm-gate-right { transform-origin:21px 7px;--rm-angle:-18deg; }
+.radar-motion :is(.rm-gate-left,.rm-gate-right) { animation:rm-gate 2.2s ease-in-out infinite; }
+.radar-motion .rm-sift { animation:rm-sift 2.2s infinite; }
+@keyframes rm-gate {
+  0%,58%,96%,100% { transform:rotate(0);opacity:.74 }
+  70%,86% { transform:rotate(var(--rm-angle));opacity:1 }
+}
+@keyframes rm-sift {
+  0%,100% { transform:translate(2px,-1px);opacity:0;animation-timing-function:ease-in }
+  6% { opacity:1 }
+  22% { transform:translate(-1px,7.5px);animation-timing-function:ease-out }
+  35% { transform:translate(-1px,1.4px);animation-timing-function:ease-in }
+  50% { transform:translate(-1px,7.5px);animation-timing-function:ease-out }
+  60% { transform:translate(-1px,4.2px);animation-timing-function:ease-in }
+  81% { transform:translate(-1px,15px);opacity:1 }
+  94% { transform:translate(-1px,16.5px);opacity:0 }
+}
+.radar-motion .rm-pan-left { --rm-rise:-3.25px;--rm-fall:3.25px; }
+.radar-motion .rm-pan-right { --rm-rise:3.25px;--rm-fall:-3.25px; }
+.radar-motion :is(.rm-pan-left,.rm-pan-right) { animation:rm-compare 2.4s ease-in-out infinite; }
+@keyframes rm-compare {
+  0%,84%,100% { transform:translateY(0) }
+  20% { transform:translateY(var(--rm-rise)) }
+  60% { transform:translateY(var(--rm-fall)) }
+}
+.radar-motion .rm-drop { animation:rm-drop 1.65s ease-in-out infinite; }
+.radar-motion .rm-lid { animation:rm-lid 1.65s ease-in-out infinite; }
+.radar-motion .rm-tray { animation:rm-tray 1.65s ease-in-out infinite; }
+@keyframes rm-drop {
+  0%,10%,100% { transform:translateY(0) }
+  40% { transform:translateY(11.6px) }
+  51%,76% { transform:translateY(10.5px) }
+}
+@keyframes rm-lid {
+  0%,34%,83%,100% { transform:scaleX(.02);opacity:0 }
+  50%,71% { transform:scaleX(1);opacity:1 }
+}
+@keyframes rm-tray { 0%,15%,100% { opacity:.62 } 49%,75% { opacity:1 } }
+
+.radar-motion .rm-fill-ring { stroke-dasharray:100;animation:rm-fill 2.1s ease-in-out infinite; }
+.radar-motion .rm-orbit { animation:rm-orbit 2.1s ease-in-out infinite; }
+@keyframes rm-fill {
+  0% { stroke-dashoffset:100;transform:rotate(-90deg);opacity:1 }
+  73%,82% { stroke-dashoffset:0;transform:rotate(-90deg);opacity:1 }
+  100% { stroke-dashoffset:0;transform:rotate(-90deg);opacity:0 }
+}
+@keyframes rm-orbit { 0% {transform:rotate(0)} 73%,100% {transform:rotate(360deg)} }
+.radar-motion .rm-sync-out { --rm-travel:14px; }
+.radar-motion .rm-sync-in { --rm-travel:-14px; }
+.radar-motion :is(.rm-sync-out,.rm-sync-in) { animation:rm-slide 1.65s cubic-bezier(.5,0,.25,1) infinite; }
+@keyframes rm-slide { 0%,9%,100% {transform:translateX(0)} 45%,62% {transform:translateX(var(--rm-travel))} }
+.radar-motion .rm-sweep { stroke-dasharray:31 69;transform:rotate(-90deg);animation:rm-spin 1.3s linear infinite; }
+@keyframes rm-spin { to {transform:rotate(270deg)} }
+.radar-motion :is(.rm-wave-a,.rm-wave-b,.rm-wave-c) { animation:rm-wave 2s ease-in-out infinite; }
+.radar-motion .rm-wave-a { animation-delay:-.8s; }
+.radar-motion .rm-wave-b { animation-delay:-.56s; }
+.radar-motion .rm-wave-c { animation-delay:-.32s; }
+@keyframes rm-wave { 0%,72%,100% { opacity:.28 } 37% {opacity:1} }
+
+/* Only one-shot feedback draws the success mark. */
+.radar-motion .rm-fold-back { --rm-nudge:2.5px; }
+.radar-motion .rm-fold-front { --rm-nudge:-2.5px; }
+.radar-motion :is(.rm-fold-back,.rm-fold-front) {
+  opacity:0;animation:rm-fold .20s ease-out both;
+}
+@keyframes rm-fold {
+  from {transform:translate(0,0);opacity:1}
+  66% {opacity:.85}
+  to {transform:translate(var(--rm-nudge),var(--rm-nudge)) scale(.8);opacity:0}
+}
+.radar-motion[data-motion=copied] { --rm-lag:135ms; }
+.radar-motion .rm-seal {
+  transform:rotate(-90deg);stroke-dasharray:100;
+  animation:rm-ink .28s cubic-bezier(.33,.04,.16,1) var(--rm-lag,0ms) both;
+}
+.radar-motion .rm-tick {
+  stroke-width:2.2;stroke-dasharray:100;
+  animation:rm-ink .24s ease-out calc(var(--rm-lag,0ms) + 125ms) both;
+}
+@keyframes rm-ink {
+  0% { stroke-dashoffset:100;opacity:0 }
+  12% { opacity:1 }
+  100% { stroke-dashoffset:0;opacity:1 }
+}
+@media (prefers-reduced-motion:reduce) {
+  svg.radar-motion[data-motion] * { animation:none; }
+  .radar-motion .rm-fill-ring { stroke-dasharray:60 40;transform:rotate(-90deg); }
+}

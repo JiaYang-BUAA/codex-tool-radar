@@ -120,6 +120,10 @@ class TransportTests(unittest.TestCase):
                 with self.assertRaises(ModelError) as failure:
                     self.post(usage)
                 self.assertIn(failure.exception.code,('api_network','api_incomplete'))
+                self.assertEqual(failure.exception.network['response_part'],'stream')
+                safe = diagnostics.decode_error(diagnostics.encode_error(failure.exception))
+                self.assertEqual(safe.network['response_part'],'stream')
+                self.assertIn('流式响应', diagnostics.message(dict(safe.network, error_code=safe.code)))
                 self.assertNotIn('private detail',str(failure.exception))
                 self.assert_one_post(usage)
                 usage.capture.assert_not_called()
@@ -227,6 +231,8 @@ class TransportTests(unittest.TestCase):
             with self.assertRaises(ModelError) as failure:
                 self.post(MagicMock())
             self.assertEqual(phase, failure.exception.network['phase'])
+            if phase == 'receive':
+                self.assertEqual(failure.exception.network['response_part'],'headers')
             self.assertEqual(1,self.conn.request.call_count)
             method.side_effect = None
 

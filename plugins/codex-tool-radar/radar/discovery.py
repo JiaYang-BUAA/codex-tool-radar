@@ -7,7 +7,7 @@ import math
 import re
 import time
 
-from .github import GitHubError, recommendation_repos, valid_repo
+from .github import GitHubError, brief, is_noise, recommendation_repos, valid_repo
 from .state import atomic_json, read_json
 
 # Only explicitly recognised technical words can contain digits. GitHub qualifiers
@@ -248,8 +248,13 @@ class Discovery:
                                   '已安装这个仓库的工具。' if key in self.installed else '仓库已归档或停用。')
                         self.mark(name,'filtered',reason)
                         continue
+                    if is_noise(repo.get('description')):
+                        grouped.pop(key, None)
+                        self.mark(name,'filtered','仓库简介疑似配置、日志或代码片段，缺少有效用途说明。')
+                        continue
                     stars = repo.get('stargazers_count')
                     if key not in grouped:
+                        repo = dict(repo, description=brief(repo.get('description')))
                         trend = self.growth(key,stars)
                         entry.update(trend)
                         if isinstance(repo.get('pushed_at'), str):
@@ -259,14 +264,18 @@ class Discovery:
                     item = grouped[key]
                     item['queries'].append(term)
                     # A strong hit deep in a single result list can overtake weak top hits.
-                    text = ' '.join([name,str(repo.get('description') or ''), ' '.join(repo.get('topics') or [])]).lower()
+                    # A long metadata dump can match every query by accident. Only count
+                    # the opening description for relevance and reward corroborated hits.
+                    text = ' '.join([name,item['repo']['description'][:300], ' '.join(repo.get('topics') or [])]).lower()
                     overlap = sum(w in text for w in term.lower().split()) / len(term.split())
+                    if overlap >= .5:
+                        item['strong_hits'] = item.get('strong_hits', 0) + 1
                     delta = item['trend'].get('star_delta',0)/item['trend'].get('sample_days',1)
                     active = str(repo.get('pushed_at') or '')[:10] >= (self.at.date()-timedelta(days=180)).isoformat()
                     quality = min(5,math.log10(max(1,stars))) if type(stars) is int else 0
                     score = 4*overlap + 4/(1+rank/5) + .6*quality + .5*active + min(3,math.log10(1+max(0,delta)))
                     item['score'] = max(item['score'],score)
-        ranked = sorted(grouped.values(),key=lambda i:i['score']+min(2,len(i['queries'])-1),reverse=True)
+        ranked = sorted(grouped.values(),key=lambda i:i['score']+min(2,max(0,i.get('strong_hits',0)-1)),reverse=True)
         queue = interleave(ranked)
         return self.prioritize(queue)
 

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-from .github import GitHub, GitHubError, metadata, valid_repo
+from .github import GitHub, GitHubError, metadata, valid_repo, brief, is_noise
 from .history import recent_work, weighted_titles
 from . import batches, rec_history, retry
 from .discovery import Discovery, channels, valid_query as _valid_query
@@ -318,6 +318,8 @@ def _query_batches(needs):
 
 def _verify(github, repo, query, pain, active):
     name = valid_repo(repo['full_name'])
+    if is_noise(repo.get('description')):
+        return None
     if name.lower() in active.skill_repos:
         child = collection_skill(github, repo, query, active)
         if child:
@@ -330,11 +332,13 @@ def _verify(github, repo, query, pain, active):
     readme = base64.b64decode(info.get('content','')).decode('utf-8',errors='replace')
     if len(readme.strip()) < 80:
         raise GitHubError('Insufficient README')
+    if is_noise(readme):
+        return None
     # Keep the budget per project bounded even when the pool grows. Skip badge markup.
     excerpt = re.sub(r'!\[[^\]\n]*\]\([^\)\n]*\)|<[^>\n]{1,500}>', ' ', readme[:10000])
     excerpt = ' '.join(excerpt.split())[:1400]
     candidate = metadata(repo) | {'candidate_id':name, 'project_name':name.split('/')[-1],
-        'project_url':'https://github.com/'+name, 'project_description':repo.get('description') or '',
+        'project_url':'https://github.com/'+name, 'project_description':brief(repo.get('description')),
         'category':'project', 'verification':'readme_verified_not_tested',
         'readme_excerpt':excerpt, 'pain_point':pain, 'matched_queries':[query]}
     if 'skill' in (name+' '+str(repo.get('description',''))).lower():
@@ -347,6 +351,33 @@ def _verify(github, repo, query, pain, active):
         except (GitHubError, UnicodeError, ValueError, KeyError):
             pass
     return candidate
+
+
+def _clean_candidate(candidate):
+    """Apply the same input bounds when a pre-upgrade ranking checkpoint skips discovery."""
+    for field in ('description', 'project_description', 'skill_description'):
+        if field in candidate:
+            if is_noise(candidate[field]):
+                return False
+            candidate[field] = brief(candidate[field])
+    if 'readme_excerpt' in candidate:
+        candidate['readme_excerpt'] = brief(candidate['readme_excerpt'], 1400)
+        if not candidate['readme_excerpt']:
+            return False
+    return True
+
+
+def clean_selections(rows, active, dismissed=()):
+    """Handle older ranking and save-only checkpoints without leaking intermediate fields."""
+    safe = []
+    for row in rows:
+        if row['full_name'].lower() in dismissed or active.matches(row):
+            continue
+        for field in ('quick_start','readme_excerpt','pain_point'):
+            row.pop(field, None)
+        if _clean_candidate(row):
+            safe.append(row)
+    return safe
 
 
 def _verify_item(github, item, active, discovery):
@@ -368,6 +399,9 @@ def _collect(github, queries, capacity, result, active, discovery, deadline):
         while pending or offset < len(queue):
             while (offset < len(queue) and len(pending) < 3 and len(verified)+len(pending) < capacity
                    and time.monotonic() < deadline):
+                if offset == 0 and (attempt := getattr(discovery, 'attempt', None)):
+                    # Only announce verification once a worker is actually about to read a repository.
+                    attempt.stage('extra_search' if stats['rounds'] > 1 else 'search', activity='reading')
                 item = queue[offset]
                 pending[pool.submit(_verify_item, github, item, active, discovery)] = offset
                 offset += 1
@@ -391,7 +425,7 @@ def _collect(github, queries, capacity, result, active, discovery, deadline):
                     errors.append({'repo':name, 'code':code,
                                    'error':'该项目说明暂时无法核实，已跳过。'})
                     continue
-                if candidate:
+                if candidate and _clean_candidate(candidate):
                     candidate.update(discovery_channels=row['channels'], matched_queries=row['queries'], **row['trend'])
                     if result.get('repeat_days') == rec_history.SMART:
                         old = discovery.records.get(name.lower())
@@ -401,7 +435,7 @@ def _collect(github, queries, capacity, result, active, discovery, deadline):
                     discovery.mark(name,'verified','说明已核实，等待筛选。')
                     verified[index] = candidate
                 else:
-                    discovery.mark(name,'filtered','已安装、当前仓库不符合条件或没有匹配的剩余 Skill。')
+                    discovery.mark(name,'filtered','已安装、说明无效或没有匹配的剩余 Skill。')
     candidates = {c['candidate_id']: c for _,c in sorted(verified.items())}
     stats['verified'] += len(candidates)
     if time.monotonic() >= deadline and (offset < len(queue) or len(candidates)<capacity):
@@ -448,8 +482,10 @@ def _rank(analyze, candidates, local, limit, previous, discovery):
     # Model decisions may reference public candidate IDs but cannot supply links or metrics.
     rows = [{k:c[k] for k in ('candidate_id','pain_point','matched_queries','category','readme_excerpt',
                               'stargazers_count','discovery_channels','star_delta','sample_days','novelty','shown_count') if k in c}
-            | {'description':str(c.get('description') or '')[:350]} for c in candidates.values()]
+            | {'description':brief(c.get('description'),350)} for c in candidates.values()]
     data = _ranking_data(local, rows, previous)
+    if discovery.result['search_stats'].get('split_ranking') and previous:
+        data['covered_uses'] = [brief(c.get('use_case'), 100) for c in discovery.result['candidates']]
     smart = ('启用智能去重。匹配度相近时优先选首次推荐的项目，目标约七成，不能为凑比例降低适用性。'
              'novelty 为 updated 只表示上游有提交，不证明发布了新版本。重复项目应有具体的新用途或变化，'
              '未见新价值且 shown_count 高的项目降低优先级。' if discovery.result.get('repeat_days') == rec_history.SMART else '')
@@ -497,6 +533,9 @@ def _rank(analyze, candidates, local, limit, previous, discovery):
             raise RuntimeError('模型推荐缺少具体用途或已有工具对比。')
         candidate = dict(candidates[name])
         candidate.pop('readme_excerpt',None)
+        candidate.pop('pain_point',None)
+        if is_noise(selection['project_description']):
+            raise ModelError('invalid_selection')
         candidate.update({k:_redact(selection[k].strip()) for k in fields})
         # Missing optional fields from older responses must not discard usable selections.
         for field in ('requirements','limitations'):
@@ -564,15 +603,13 @@ def _quota_notes(github, result, prior_hits):
     return None
 
 
-def _preview(pending, limit):
-    # Only public repository data. Do not present model text or unverified links as decisions.
-    rows = []
-    for item in list(pending.values())[:limit]:
-        row = {k:v for k,v in item.items() if k not in ('pain_point','readme_excerpt')}
-        row.update(reason='仓库说明已核实，模型暂未完成适用性筛选。',
-                   use_case='检索方向：'+'、'.join(row.get('matched_queries',[])[:3]))
-        rows.append(row)
-    return rows
+def _split_ranking(pending, limit):
+    """Reserve one of the two existing ranking calls for the rest of a heavy shortlist."""
+    if len(pending) <= 24 or limit < 2:
+        return False
+    evidence = sum(len(row.get('readme_excerpt') or '') + len(row.get('description') or '')
+                   for row in pending.values())
+    return limit >= 6 or evidence > 24_000
 
 
 def recommend_with_codex(home: Path, limit: int = 8, *, settings=None, state_dir=None, attempt=None) -> dict:
@@ -704,9 +741,6 @@ def _generate(home, limit, settings, state, attempt, provider, model, effort, us
     installed_repos = active.whole_repos - active.skill_repos
     if resume_rank or resume_extra:
         result = previous['result']
-        # Resumed rounds may include selections made before trial text was retired.
-        for row in result['candidates']:
-            row.pop('quick_start', None)
         stats = result['search_stats']
     # Client cache counters restart on resume but the report covers the entire round.
     prior_hits = stats.get('github_cache_hits', 0)
@@ -725,13 +759,19 @@ def _generate(home, limit, settings, state, attempt, provider, model, effort, us
         # Re-check exclusions and installed tools before sending any cached candidate.
         # Keep this round's earlier selections even if a partial save started the repeat timer.
         dismissed = set(rec_history.dismissed(records))
-        result['candidates'] = [row for row in result['candidates']
-                                if row['full_name'].lower() not in dismissed and not active.matches(row)]
+        result['candidates'] = clean_selections(result['candidates'], active, dismissed)
         for name, candidate in list(pending.items()):
-            if name.lower() in blocked or active.matches(candidate):
+            if name.lower() in blocked or active.matches(candidate) or not _clean_candidate(candidate):
                 pending.pop(name)
-                discovery.mark(name,'filtered','已安装或已被排除。')
+                discovery.mark(name,'filtered','已安装、已被排除或说明无效。')
+                stats['verified'] -= 1
+        if resume_rank and not pending and not result['candidates']:
+            # No valid material remains from the failed pass. Keep the last good report.
+            retry.clear(state)
+            raise ModelError('resume_filtered')
         rounds = rounds[stats['rounds']-1:] if resume_rank else (extra_tasks,)
+        if stats.get('split_ranking'):
+            rounds = rounds[:1]
     else:
         remaining_time = 120
         pending = {}
@@ -762,7 +802,8 @@ def _generate(home, limit, settings, state, attempt, provider, model, effort, us
             if anonymous:
                 capacity = min(capacity, max(0, (18 if stats['rounds']==0 and extra_tasks else 24)-stats['verified']))
             if from_pool:
-                capacity = min(12 if anonymous else 40, max(12, limit*3))
+                # A swap keeps its single-call contract. Leave surplus choices for later swaps.
+                capacity = min(12 if anonymous else max(20,limit), max(12, limit*3))
             budget = remaining_time * 0.65 if not stats['rounds'] and extra_tasks else remaining_time
             pending.update(_collect(github, queries, capacity, result, active,
                                     discovery, before+budget))
@@ -774,6 +815,8 @@ def _generate(home, limit, settings, state, attempt, provider, model, effort, us
                 if not result['candidates']:
                     raise ModelError(github_error or 'github_search')
                 result['partial_error'] = github_error or 'github_search'
+                stats['ranking_fallback'] = True
+                result['preview_candidates'] = []
                 break
             # If the first pool cannot fill the request, expand before spending a ranking call.
             if stats['rounds']==1 and extra_tasks and len(pending)<limit and remaining_time>0:
@@ -781,33 +824,46 @@ def _generate(home, limit, settings, state, attempt, provider, model, effort, us
         if not pending:
             continue
         stage = 'extra_ranking' if stats['rounds']>1 else 'ranking'
-        if attempt:
-            retry.publish_preview(attempt,stage,pending)
-            attempt.stage(stage)
-            attempt.save('ranking', plan, result=result, entries=discovery.entries, samples=discovery.samples,
-                         pending=pending, summaries=summaries, remaining_time=remaining_time)
-        try:
-            picks, summary = _rank(analyze, pending, local, remaining,
-                [c['candidate_id'] for c in result['candidates']], discovery)
-        except (RuntimeError, ValueError, OSError, TypeError) as exc:
-            problem = exc if isinstance(exc, ModelError) else ModelError('invalid_selection')
-            if not result['candidates']:
-                # A preview is kept apart from the last successful report and recommendation history.
-                result['candidates'] = _preview(pending, remaining)
+        # Two ranking calls maximum, even if an earlier pass returned zero picks.
+        # The discovery queue already interleaves sources. Reserve slots for its second half.
+        if not from_pool and not stats['evaluated'] and _split_ranking(pending, remaining):
+            stats['split_ranking'] = True
+        while pending:
+            first_half = stats.get('split_ranking') and not stats['evaluated']
+            count = (len(pending)+1)//2 if first_half else len(pending)
+            group = dict(list(pending.items())[:count])
+            remaining = limit - len(result['candidates'])
+            slots = (remaining+1)//2 if first_half else remaining
+            if attempt:
+                # Save the successful selections together with only the unfinished work.
+                # In particular, an interrupted second call must never replay the first.
+                attempt.stage(stage)
+                attempt.save('ranking', plan, result=result, entries=discovery.entries, samples=discovery.samples,
+                             pending=pending, summaries=summaries, remaining_time=remaining_time)
+                retry.publish_preview(attempt, stage, pending, evaluated=stats['evaluated'], verified=stats['verified'])
+            try:
+                picks, summary = _rank(analyze, group, local, slots,
+                    [c['candidate_id'] for c in result['candidates']], discovery)
+            except (RuntimeError, ValueError, OSError, TypeError) as exc:
+                problem = exc if isinstance(exc, ModelError) else ModelError('invalid_selection')
+                # A failed pass never replaces the last successful report, even after some picks.
                 stats['ranking_fallback'] = True
-            result['partial_error'] = problem.code
-            if getattr(problem, 'network', None):
-                result['partial_network'] = problem.network
-            for name in pending:
-                discovery.mark(name,'verified','模型评估未完成。')
-            result['errors'].append({'code':'ranking_failed','error':'模型评估未完成，临时展示已核实说明的候选。'
-                                     if stats.get('ranking_fallback') else '补搜评估未完成，保留第一轮结果。'})
+                result['preview_candidates'] = retry.preview_rows(pending.values(), limit)
+                result['partial_error'] = problem.code
+                if getattr(problem, 'network', None):
+                    result['partial_network'] = problem.network
+                for name in pending:
+                    discovery.mark(name,'verified','模型评估未完成。')
+                result['errors'].append({'code':'ranking_failed','error':'模型筛选未完成，保留上次成功推荐。'})
+                break
+            stats['evaluated'] += len(group)
+            for name in group:
+                del pending[name]
+            result['candidates'].extend(picks)
+            if summary:
+                summaries.append(summary)
+        if stats.get('ranking_fallback') or stats.get('split_ranking'):
             break
-        stats['evaluated'] += len(pending)
-        pending.clear()
-        result['candidates'].extend(picks)
-        if summary:
-            summaries.append(summary)
         if attempt:
             # Advance directly to the next safe step, without first deleting the checkpoint.
             if stats['rounds'] == 1 and extra_tasks and remaining_time > 0 and len(result['candidates']) < limit:
@@ -823,7 +879,7 @@ def _generate(home, limit, settings, state, attempt, provider, model, effort, us
         stats['batch_empty'] = True
     result['summary'] = ' '.join(dict.fromkeys(summaries))[:3000] if stats['evaluated'] else '没有找到满足当前筛选条件且可核实说明的候选。'
     if stats.get('ranking_fallback'):
-        result['summary'] = '已核实项目说明，模型筛选尚未完成。以下为临时候选。'
+        result['summary'] = '模型筛选未完成，临时候选不计入正式推荐。'
     if (cache_key and not reused and not plan['filter_stats'] and not result.get('partial_error')
             and result['candidates'] and stats['queries_succeeded'] == stats['queries_attempted']):
         retry.store_plan(state, cache_key, plan['needs'])

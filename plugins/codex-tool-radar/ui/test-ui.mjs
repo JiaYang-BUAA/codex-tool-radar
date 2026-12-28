@@ -5,6 +5,7 @@ import {webcrypto} from 'node:crypto';
 const html=await readFile('index.html','utf8');
 const uiVersion = JSON.parse(await readFile('package.json','utf8')).version;
 const dom=new JSDOM(html,{url:'https://local-ui.invalid'});
+assert.equal(dom.window.document.querySelector('#version').textContent,'工具雷达 '+uiVersion);
 const calls=[];
 const timers = new Map();
 let timerId = 0;
@@ -66,6 +67,8 @@ class FakeApp{addEventListener(){}getHostContext(){return {theme:'light'}}async 
   row.feedback=dismissed?'rejected':args.arguments.useful?'accepted':'shown';
   modelInfo.dismissed_repos=historyItems.filter(item=>item.feedback==='rejected').map(item=>item.full_name.toLowerCase());
   data={dismissed_repos:modelInfo.dismissed_repos,feedback:row.feedback};
+}else if(args.name==='radar_recommendation_seen'){
+  data={seen:true};
 }else if(args.name==='radar_settings'){
   const {api_key_encrypted,remove_api_key,...rest}=args.arguments;
   if(api_key_encrypted) Object.assign(modelInfo,{api_key_source:'saved',api_key_configured:true});
@@ -84,7 +87,11 @@ reports.recommend.candidates.push(
  {project_name:'Large Project',project_url:'javascript:evil()',project_description:'测试未知链接被阻止，较大 Star 数按紧凑格式显示。',stargazers_count:12345,full_name:'example/large'},
  {project_name:' ',skill_name:'',full_name:''}
 );
-const raw=(await readFile('app.js','utf8')).replace(/^import .*;\r?\n/gm,'');
+const glyphs=(await readFile('motion.js','utf8')).replace(/^export /gm,'');
+// Keep the cue timers separate from the synthetic network and autosave clocks below.
+const raw='const {setMotion,flashMotion}=((setTimeout,clearTimeout)=>{'+glyphs+
+  '\nreturn {setMotion,flashMotion};})(globalThis.setTimeout,globalThis.clearTimeout);\n'+
+  (await readFile('app.js','utf8')).replace(/^import .*;\r?\n/gm,'');
 const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
 const harness=new AsyncFunction('window','document','App','OpenAIExtensions','applyDocumentTheme','applyHostStyleVariables','setTimeout','setInterval',raw+'\nreturn {state,render,snapshot,run,app};');
 const api=await harness(dom.window,dom.window.document,FakeApp,class{},()=>{},()=>{},resolve=>{resolve();return 0},()=>0);
@@ -258,7 +265,7 @@ assert.match(helpOf(d.querySelector('#recommendation-count')).textContent,/较�
 {
   const before = calls.length;
   for (const id of ['recommend','next-batch','work-days','min-stars','reasoning-effort','analysis-summary',
-       'use-codex-model','separate-planning','repeat-days','auto-update','updates-hours','recommend-hours',
+       'use-codex-model','separate-planning','repeat-days','auto-update','updates-hours','recommend-hours','notify-recommendations',
        'model-provider','api-key','github-token','history-sort','check-updates','refresh-efficiency','calls-provider']) {
     const node = d.getElementById(id), tip = helpOf(node);
     assert.equal(tip.getAttribute('role'),'tooltip',id);
@@ -327,11 +334,14 @@ assert.ok(clipboardText.includes('https://github.com/example/workflow'));
 assert.doesNotMatch(clipboardText,/example\/science|example\/large|javascript:|evil|文档修订/);
 assert.equal(promptField.hidden,true);
 assert.match(d.querySelector('#copy-result').textContent,/已复制/);
+assert.equal(copyInstall.querySelector('[data-motion]')?.dataset.motion,'copied');
 selectAll.click();
 assert.equal(selectAll.checked,true);
+assert.equal(copyInstall.querySelector('[data-motion]')?.dataset.motion,'copy');
 firstWindow.navigator.clipboard.writeText=async()=>{throw new Error('restricted')};
 await copyInstall.onclick();
 assert.equal(promptField.hidden,false);
+assert.equal(copyInstall.querySelector('[data-motion]')?.dataset.motion,'copy');
 assert.ok(promptField.value.includes('https://github.com/example/science'));
 assert.equal(promptField.selectionEnd,promptField.value.length);
 assert.equal(calls.length,beforeCopy);
@@ -390,14 +400,24 @@ assert.match(await showResult([{error:'legacy'}]),/检索结果不完整/);
 assert.match(await showResult([{code:'network_budget'},readmeIssue],stats),/部分检索未完成.*已跳过/);
 assert.match(await showResult([{code:'search_incomplete'},{code:'ranking_failed'}],stats,projectReport.candidates),/部分检索未完成.*部分候选未能完成模型评估/);
 assert.equal(resultBox.querySelectorAll('.candidate').length,4);
+const configDump = '# Automatically generated file; DO NOT EDIT. # OpenWrt Configuration ' +
+  '# CONFIG_TARGET_X is not set CONFIG_MODULES=y '.repeat(5300);
+const legacyConfig = {full_name:'demo/.config',project_name:'.config',project_description:configDump,
+  description:configDump,stargazers_count:381};
 modelInfo.recommendation_run = {status:'partial',stage:'ranking',can_resume:true,resume_stage:'ranking',resume_id:'pending'};
-await showResult([{code:'ranking_failed'}],{...stats,ranking_fallback:true,plan_fallback:true,plan_skipped:4,github_cache_hits:9,
-  github_limited:true,github_retry_at:Math.ceil(Date.now()/1000)+30},projectReport.candidates);
-assert.match(d.querySelector('#recommend-fallback').textContent,/临时候选.*README.*AI 筛选.*本地通用检索词.*GitHub 请求受限.*后重试/s);
+await showResult([{code:'ranking_failed'}],{...stats,evaluated:0,ranking_fallback:true,plan_fallback:true,plan_skipped:4,github_cache_hits:9,
+  github_limited:true,github_retry_at:Math.ceil(Date.now()/1000)+30},[legacyConfig]);
+assert.match(d.querySelector('#recommend-fallback').textContent,/本地通用检索词.*GitHub 请求受限.*后重试/s);
 assert.match(d.querySelector('#discovery-stats').textContent,/跳过 4 组.*GitHub 缓存命中 9 次/);
 assert.doesNotMatch(d.querySelector('#discovery-stats').textContent,/复用相同工作分析/);
-assert.match(d.querySelector('#retained-result').textContent,/本轮临时候选/);
-assert.doesNotMatch(d.querySelector('#last-recommend-mode').textContent,/上一份推荐/);
+assert.match(d.querySelector('#retained-result').textContent,/上次的部分结果/);
+assert.match(d.querySelector('#preview-label').textContent,/临时候选.*尚未完成 AI 筛选/);
+assert.match(d.querySelector('#preview-list').textContent,/\.config/);
+assert.ok(!d.querySelector('#ranking-preview').hidden && !d.querySelector('#ranking-preview').open);
+assert.equal(d.querySelector('#preview-list .install-choice'),null);
+assert.equal(resultBox.querySelectorAll('.candidate').length,4);
+assert.doesNotMatch(resultBox.textContent,/\.config/);
+assert.doesNotMatch(d.body.textContent,/CONFIG_MODULES/);
 assert.ok(!d.querySelector('#resume-recommend').hidden);
 modelInfo.recommendation_run = null;
 await showResult([],{...stats,plan_reused:true},projectReport.candidates);
@@ -523,6 +543,80 @@ assert.equal(d.querySelector('#use-codex-model').checked,true);
 assert.equal(d.querySelector('#recommendation-count').value,'12');
 assert.equal(d.querySelector('.toggle-state').textContent,'开启');
 {
+  const button = d.querySelector('#notify-recommendations');
+  const label = d.querySelector('#notify-recommendations-label');
+  const row = button.closest('.setting-row');
+  assert.equal(row.hidden,false);
+  assert.equal(button.checked,true); // Legacy settings without a saved preference.
+  assert.equal(label.textContent,'开启');
+  assert.match(helpOf(button).textContent,/正在查看工作台时不重复提醒/);
+  modelInfo.notification_supported=false;
+  await api.snapshot();
+  assert.ok(row.hidden && button.disabled);
+  modelInfo.notification_supported=true;
+  await api.snapshot();
+  assert.ok(!row.hidden && !button.disabled);
+  const runs = calls.filter(c=>c.name==='radar_run').length;
+  const currentCall = api.app.callServerTool;
+  api.app.callServerTool=async args=>{
+    if (args.name==='radar_settings') throw Error('settings unavailable');
+    return currentCall(args);
+  };
+  button.checked = false;
+  await button.onchange();
+  assert.equal(api.state.settingsDirty,true);
+  assert.equal(label.textContent,'关闭');
+  await api.snapshot();
+  assert.equal(button.checked,false);
+  api.app.callServerTool=currentCall;
+  await d.querySelector('#retry-settings').onclick();
+  assert.equal(savedSettings.notify_recommendations,false);
+  assert.equal(api.state.settingsDirty,false);
+  await api.snapshot();
+  assert.equal(button.checked,false);
+  button.checked=true;
+  await button.onchange();
+  assert.equal(savedSettings.notify_recommendations,true);
+  assert.equal(label.textContent,'开启');
+  assert.equal(calls.filter(c=>c.name==='radar_run').length,runs);
+  const receipts = () => calls.filter(c=>c.name==='radar_recommendation_seen').map(c=>c.arguments.run_id);
+  const first = 'a'.repeat(32), second = 'b'.repeat(32);
+  const oldFocus=d.hasFocus;
+  let focus=false;
+  d.hasFocus=()=>focus;
+  const run = {status:'completed',run_id:first,completed_at:new Date().toISOString()};
+  modelInfo.scheduler={last_runs:{recommend:run}};
+  await d.querySelector('[data-tab="workspace"]').onclick();
+  await api.snapshot();
+  assert.deepEqual(receipts(),[]); // A background Codex window may continue to poll.
+  focus=true;
+  d.hidden=true;
+  await api.snapshot();
+  assert.deepEqual(receipts(),[]);
+  d.hidden=false;
+  await d.querySelector('[data-tab="settings"]').onclick();
+  await api.snapshot();
+  assert.deepEqual(receipts(),[]);
+  await d.querySelector('[data-tab="workspace"]').onclick();
+  await api.snapshot();
+  assert.deepEqual(receipts(),[first]);
+  run.status='running'; run.run_id=second;
+  await api.snapshot();
+  assert.deepEqual(receipts(),[first]);
+  run.status='failed';
+  await api.snapshot();
+  assert.deepEqual(receipts(),[first,second]);
+  run.run_id='c'.repeat(32);run.completed_at='2020-01-01T00:00:00Z';
+  await api.snapshot();
+  assert.deepEqual(receipts(),[first,second]);
+  d.hasFocus=oldFocus;
+  delete modelInfo.scheduler;
+  delete modelInfo.notification_supported;
+  await d.querySelector('[data-tab="settings"]').onclick();
+  await api.snapshot();
+  console.log('PASS: desktop notification opt-out, autosave, foreground receipt, hidden tabs, background windows and stale results.');
+}
+{
   const button = d.querySelector('#auto-update');
   assert.equal(button.checked,true);
   const initialCall = api.app.callServerTool;
@@ -622,10 +716,15 @@ assert.equal(d.querySelector('.toggle-state').textContent,'开启');
   console.log('PASS: front-end and service version transitions, stale connections, draft retention, busy tasks and read-only refresh.');
   // A second open window switched it off. Changing a different field must respect that.
   savedSettings.auto_update = false;
+  savedSettings.notify_recommendations = false;
   const oldMin = d.querySelector('#min-stars').value;
   d.querySelector('#min-stars').value = '87';
   await d.querySelector('#min-stars').onchange();
   assert.ok(!Object.hasOwn(calls.filter(c=>c.name==='radar_settings').at(-1).arguments,'auto_update'));
+  assert.ok(!Object.hasOwn(calls.filter(c=>c.name==='radar_settings').at(-1).arguments,'notify_recommendations'));
+  assert.equal(d.querySelector('#notify-recommendations').checked,false);
+  assert.equal(d.querySelector('#notify-recommendations-label').textContent,'关闭');
+  console.log('PASS: desktop reminder toggle, platform visibility, defaults, save retry, persistence and other-window changes.');
   assert.equal(button.checked,false);
   d.querySelector('#min-stars').value = oldMin;
   await d.querySelector('#min-stars').onchange();
@@ -653,7 +752,7 @@ for (const id of ['work-days','custom-days','recommendation-count','min-stars','
   assert.ok(d.querySelector('#workspace #'+id),id);
   assert.equal(d.querySelector('#settings-form #'+id),null);
 }
-for (const id of ['model-provider','api-key','recommend-hours','updates-hours','auto-update']) {
+for (const id of ['model-provider','api-key','recommend-hours','updates-hours','auto-update','notify-recommendations']) {
   assert.ok(d.querySelector('#settings-form #'+id),id);
 }
 assert.equal(d.querySelector('#min-stars').value,'0');
@@ -724,6 +823,15 @@ assert.deepEqual([...historyList.querySelectorAll('.history-count')].map(n=>n.te
 assert.equal(d.querySelector('#candidates .history-count'),null);
 assert.equal(historyRows()[2].querySelector('.candidate-title').href,'https://github.com/example/science');
 assert.doesNotMatch(historyRows()[3].textContent,/1970|时间未记录/);
+const originalHistoryDescription = historyItems[3].project_description;
+historyItems[3].project_description = '帮你整理工作资料。'.repeat(8000);
+await historyTab.onclick();
+assert.equal(historyRows()[3].querySelector('.candidate-description').textContent.length,500);
+historyItems[3].project_description = configDump;
+await historyTab.onclick();
+assert.doesNotMatch(historyRows()[3].textContent,/CONFIG_TARGET/);
+historyItems[3].project_description = originalHistoryDescription;
+await historyTab.onclick();
 await historyRows()[1].querySelector('.useful').onclick();
 assert.equal(historyRows()[1].querySelector('.useful').getAttribute('aria-pressed'),'true');
 await historyRows()[1].querySelector('.useful').onclick();
@@ -926,16 +1034,19 @@ const reloadModels = d.querySelector('#api-field [data-model-refresh]');
   assert.deepEqual(tests[0],{args:{name:'radar_test_connection',arguments:{}},options:{timeout:20000}});
   assert.ok(testConnection.disabled);
   assert.match(connectionStatus.textContent,/不调用模型/);
+  assert.equal(connectionStatus.querySelector('[data-motion]')?.dataset.motion,'checking');
   testReply({structuredContent:{ok:true,route:'system',attempts:1,phase:'receive',elapsed_ms:307,message:'已验证密钥。'}});
   await first;
   assert.equal(testConnection.disabled,false);
   assert.equal(connectionStatus.dataset.result,'ok');
+  assert.equal(connectionStatus.querySelector('[data-motion]')?.dataset.motion,'done');
   assert.match(connectionStatus.textContent,/已验证密钥.*系统代理.*307 毫秒/);
   assert.doesNotMatch(connectionStatus.textContent,/接收响应/);
   const failed = testConnection.onclick();
   testReply({structuredContent:{ok:false,route:'environment',attempts:2,code:'api_tls',message:'安全连接失败。'}});
   await failed;
   assert.equal(connectionStatus.dataset.result,'failed');
+  assert.equal(connectionStatus.querySelector('[data-motion]')?.dataset.motion,'error');
   assert.match(connectionStatus.textContent,/安全连接失败.*环境变量代理.*尝试 2 次/);
   assert.equal(testConnection.textContent,'重新测试');
   const obsolete = testConnection.onclick();
@@ -1392,6 +1503,9 @@ coldDom.window.close();
   const resume=get('#resume-recommend');
   const generate=get('#recommend');
   const stage=get('#recommend-stage');
+  const icon=()=>stage.querySelector('svg.radar-motion');
+  assert.equal(icon().dataset.motion,'paused');
+  assert.equal(icon().getAttribute('aria-hidden'),'true');
   const retained=get('#retained-result');
   const failures=get('#recommend-failures');
   const failureList=get('#failure-list');
@@ -1407,6 +1521,7 @@ coldDom.window.close();
   assert.equal(generate.textContent,'重新生成');
   await get('#refresh').onclick();
   assert.equal(get('#notice').textContent,'页面已刷新。');
+  assert.equal(get('#refresh [data-motion]')?.dataset.motion,'done');
   assert.match(stage.textContent,/筛选失败/);
   const planningFailure = {status:'failed',stage:'planning',phase:'connect',completed_at:'2026-12-18T06:48:25Z',
     error:'安全连接失败。',code:'api_tls',route:'system',attempts:2};
@@ -1417,6 +1532,7 @@ coldDom.window.close();
   await retry.snapshot();
   assert.ok(!failures.hidden && !failures.open);
   assert.equal(failureList.children.length,2);
+  assert.equal(icon().dataset.motion,'error');
   assert.match(failureList.textContent,/分析近期工作.*安全连接失败.*系统代理.*建立连接.*尝试 2 次.*api_tls.*GitHub 检索/);
   assert.match(get('#recommend-error').textContent,/未发送模型请求/);
   assert.ok(get('#calls').contains(failures));
@@ -1444,6 +1560,7 @@ coldDom.window.close();
   snapshot.reports.recommend=null;
   await retry.snapshot();
   assert.ok(retained.hidden && resume.hidden && get('#candidates').hidden);
+  assert.ok(!get('#no-recommendations').hidden);
   assert.match(get('#recommend-error').textContent,/未记录/);
   await resume.onclick();
   assert.equal(starts.length,0);
@@ -1470,17 +1587,19 @@ coldDom.window.close();
   await attempt;
   assert.deepEqual(starts,[{action:'recommend',resume_id:failed.resume_id}]);
   assert.match(phases.join(' '),/AI 筛选中.*GitHub 补搜中.*AI 补充筛选中/);
-  assert.match(retained.textContent,/已保留本轮已选项目/);
+  assert.match(retained.textContent,/当前显示上次成功结果/);
   assert.ok(get('#notice').hidden);
   assert.equal(resume.hidden,false);
-  jobs.push({status:'running',stage:'planning',usage_runs:[apiUsage]}, {status:'running',stage:'search'}, failed);
+  jobs.push({status:'running',stage:'planning',usage_runs:[apiUsage]}, {status:'running',stage:'search'},
+    {status:'running',stage:'search',activity:'reading'}, failed);
   snapshot.recommendation_run=failed;
   snapshot.usage_runs=[codexUsage,apiUsage];
   await generate.onclick();
   assert.equal(usagePoll.at(-2),'9,850');
   assert.match(get('.usage-run summary').textContent,/失败.*2 次/);
   assert.match(get('.usage-run .usage-calls').textContent,/API 等价/);
-  assert.match(phases.join(' '),/分析近期工作中.*GitHub 检索中/);
+  assert.match(phases.join(' '),/分析近期工作中.*GitHub 检索中.*核实项目说明中/);
+  assert.equal(icon().dataset.motion,'paused');
   assert.deepEqual(starts[1],{action:'recommend'});
   assert.equal(get('#project-total').textContent,'4');
   snapshot.recommendation_run={...failed,resume_stage:'extra_search'};
@@ -1495,8 +1614,23 @@ coldDom.window.close();
   await resume.onclick();
   assert.match(phases.at(-1),/保存推荐中/);
   assert.ok(retained.hidden && resume.hidden && get('#recommend-run').hidden);
+  assert.equal(icon(),null);
+  assert.equal(generate.querySelector('[data-motion]')?.dataset.motion,'done');
   assert.equal(generate.textContent,'生成推荐');
   assert.equal(starts.length,3);
+  for (const [name,activity,kind] of [['planning',null,'thinking'],['search',null,'searching'],
+    ['search','reading','reading'],['extra_search','reading','reading'],['extra_search',null,'searching'],
+    ['ranking',null,'filtering'],['extra_ranking',null,'filtering'],['saving',null,'saving']]) {
+    snapshot.recommendation_run={status:'running',stage:name,activity};
+    await retry.snapshot();
+    assert.equal(icon().dataset.motion,kind);
+    const first=icon();
+    await retry.snapshot();
+    assert.equal(icon(),first,'Polling must preserve the active SVG');
+    assert.equal(stage.querySelectorAll('svg').length,1);
+    assert.equal(generate.querySelector('svg'),null,'The last success is cleared by a new task');
+  }
+  assert.equal(starts.length,3,'No extra recommendation requested by motion changes');
   w.close();
 }
 
@@ -1906,6 +2040,70 @@ for (const page of ['history','installed','efficiency','calls','settings','works
   snapshot.recommendation_run=null;
   await panel.snapshot();
   assert.ok(get('#ranking-preview').hidden);
+  // An interrupted ranking has a separate, read-only preview. Refreshing the
+  // same preview keeps it open, but switching from live to failed collapses it.
+  snapshot.recommendation_run={status:'running',stage:'ranking',preview:{...preview,evaluated:20,verified:40}};
+  await panel.snapshot();
+  assert.match(get('#recommend-stage').textContent,/已筛选 20 \/ 40/);
+  const liveGlyph=get('#recommend-stage svg');
+  snapshot.recommendation_run.preview.evaluated=24;
+  await panel.snapshot();
+  assert.match(get('#recommend-stage').textContent,/已筛选 24 \/ 40/);
+  assert.equal(get('#recommend-stage svg'),liveGlyph);
+  get('#ranking-preview').open=true;
+  await panel.snapshot();
+  assert.ok(get('#ranking-preview').open);
+  const partial={status:'partial',stage:'ranking',error:'响应中断。',can_resume:true,resume_stage:'ranking',resume_id:'resume-token'};
+  snapshot.recommendation_run=partial;
+  snapshot.ranking_preview={...preview,evaluated:20,verified:40,candidates:[legacyConfig,{...candidate,project_name:'Pending'}]};
+  await panel.snapshot();
+  assert.match(get('#recommend-stage').textContent,/中断.*已筛选 20 \/ 40/);
+  assert.match(get('#retained-result').textContent,/上次成功结果/);
+  assert.ok(!get('#ranking-preview').open && !get('#ranking-preview').hidden);
+  assert.match(get('#preview-list').textContent,/Pending/);
+  assert.equal(get('#preview-list button, #preview-list input'),null);
+  assert.doesNotMatch(get('#candidates').textContent,/Pending|\.config/);
+  assert.equal(get('#candidates .candidate-title').textContent,'Library');
+  assert.equal(get('#project-total').textContent,'1');
+  assert.ok(!get('#resume-recommend').hidden && !get('#resume-recommend').disabled);
+  snapshot.reports.recommend=null;
+  await panel.snapshot();
+  assert.ok(!get('#no-recommendations').hidden && get('#install-tools').hidden);
+  assert.equal(get('.install-choice'),null);
+  // Even a pre-1.0.10 service with no previous report must not promote a failed preview.
+  delete snapshot.ranking_preview;
+  snapshot.reports.recommend={search_stats:{ranking_fallback:true},candidates:[legacyConfig]};
+  await panel.snapshot();
+  assert.ok(!get('#ranking-preview').hidden && !get('#no-recommendations').hidden);
+  assert.equal(get('.install-choice'),null);
+  assert.doesNotMatch(w.document.body.textContent,/CONFIG_TARGET/);
+  assert.equal(starts.length,1);
+  snapshot.recommendation_run=null;
+  snapshot.reports.recommend=report;
+  await panel.snapshot();
+  assert.ok(get('#ranking-preview').hidden && get('#no-recommendations').hidden);
+  // Simulate a three-line box in jsdom (the browser computes the actual height).
+  Object.defineProperty(w.HTMLParagraphElement.prototype,'clientHeight',{configurable:true,get(){return 71;}});
+  Object.defineProperty(w.HTMLParagraphElement.prototype,'scrollHeight',{configurable:true,get(){return this.textContent.length>100?215:71;}});
+  snapshot.reports.recommend={...report,candidates:[{...candidate,project_description:'按列核对表格数据。'.repeat(30000)}]};
+  await panel.snapshot();
+  const summary=get('#candidates .candidate-description');
+  const toggle=get('#candidates .description-toggle');
+  assert.equal(summary.textContent.length,500);
+  assert.match(summary.textContent,/…$/);
+  assert.equal(toggle.getAttribute('aria-controls'),summary.id);
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  toggle.click();
+  assert.equal(toggle.getAttribute('aria-expanded'),'true');
+  assert.ok(summary.classList.contains('expanded'));
+  toggle.click();
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  assert.ok(!summary.classList.contains('expanded'));
+  snapshot.reports.recommend=report;
+  await panel.snapshot();
+  assert.equal(get('#candidates .description-toggle'),null);
+  delete w.HTMLParagraphElement.prototype.clientHeight;
+  delete w.HTMLParagraphElement.prototype.scrollHeight;
   assert.ok(get('#efficiency').hidden);
   assert.equal(get('#workspace #efficiency, #workspace #diagnosis-list, #workspace #refresh-efficiency'),null);
   assert.equal(get('#efficiency').dataset.panel,'efficiency');
@@ -1927,9 +2125,12 @@ for (const page of ['history','installed','efficiency','calls','settings','works
   assert.match(get('#diagnosis-mode').textContent,/Codex 账号.*消耗 Codex 额度/);
   assert.equal(starts.length,beforeDiagnosis);
   assert.match(get('#efficiency').textContent,/3 个会话.*可复用.*Library.*命令模板/);
-  assert.equal(get('#efficiency script, #efficiency svg, #efficiency img'),null);
+  assert.equal(get('#efficiency script, #efficiency svg:not(.radar-motion), #efficiency img, #efficiency [onload]'),null);
+  assert.equal(get('#efficiency svg').parentElement,get('.copy-optimization'));
+  assert.equal(get('#efficiency svg').dataset.motion,'copy');
   assert.equal(w.document.querySelectorAll('#efficiency a').length,1);
   await get('.copy-optimization').onclick();
+  assert.equal(get('.copy-optimization svg').dataset.motion,'copied');
   assert.equal(clipboard,hint);
   assert.doesNotMatch(get('#diagnosis-list').textContent,/如何验证/);
   assert.equal(get('#efficiency').hidden,false);
@@ -1971,6 +2172,7 @@ for (const page of ['history','installed','efficiency','calls','settings','works
   jobs.push({status:'running',stage:'diagnosis',usage_runs:[diagnosisUsage]},async()=>{
     assert.ok(diagnosticButton.disabled && get('#recommend').disabled && get('#check-updates').disabled);
     assert.match(get('#diagnosis-status').textContent,/分析重复步骤.*保留上次/);
+    assert.equal(get('#diagnosis-status svg').dataset.motion,'comparing');
     assert.equal(get('#diagnosis-list').getAttribute('aria-busy'),'true');
     assert.match(get('.usage-model').textContent,/效率诊断.*OpenAI API/);
     assert.match(get('.usage-call-head').textContent,/效率诊断/);
@@ -2058,6 +2260,7 @@ for (const page of ['history','installed','efficiency','calls','settings','works
   assert.equal(pauses,1);
   assert.equal(get('#check-updates').textContent,'继续检查');
   assert.match(get('#update-progress').textContent,/已暂停/);
+  assert.equal(get('#update-progress-label svg').dataset.motion,'paused');
   jobs.push(()=>{snapshot.update_progress={...progress,status:'completed',done:10,remaining:0};return {
     status:'completed',result:{results:[]},update_progress:snapshot.update_progress};});
   await get('#check-updates').onclick();
@@ -2135,10 +2338,13 @@ for (const page of ['history','installed','efficiency','calls','settings','works
   console.log('PASS: smart repeat policy, details, explicit batch, preview, elapsed time, diagnosis prompt, stale coverage and pause/resume.');
 }
 const built=await readFile('app.html','utf8');
+assert.ok(built.includes('@keyframes rm-breathe'));
+assert.ok(built.includes('prefers-reduced-motion:reduce'));
+assert.ok(!built.includes('stage-spin'));
 const logo=(await readFile('../assets/radar.svg','utf8')).trim();
 assert.ok(built.includes(logo));
 d.querySelector('script').remove();
-d.querySelector('style').textContent=await readFile('style.css','utf8');
+d.querySelector('style').textContent=(await Promise.all(['style.css','motion.css'].map(f=>readFile(f,'utf8')))).join('\n');
 d.querySelector('.brand-mark').innerHTML=logo;
 d.querySelector('#notice').textContent='视觉回归测试数据；此文件不包含在插件交付包中。';
 d.querySelector('#notice').hidden=false;

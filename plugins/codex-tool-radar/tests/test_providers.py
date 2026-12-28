@@ -251,7 +251,7 @@ class Preferences(unittest.TestCase):
             self.assertEqual('openai',server.snapshot()['settings']['model_provider'])
 
     def test_missing_key_preserves_previous_report(self):
-        self.save(model_provider='openai', use_codex_model=True)
+        self.save(model_provider='openai', use_codex_model=True, notify_recommendations=False)
         root = Path(__file__).resolve().parents[1]
         report = self.home/'tool-radar/reports/recommend.json'
         atomic_json(report, {'previous': True})

@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 
 from .identity import candidate_target, repository_key as _repo
+from .github import brief
 from .state import atomic_json, read_json
 
 SMART = -2
@@ -128,7 +129,7 @@ def _merge(records, report):
                          'match_terms':match_terms(row.get('matched_queries')),
                          'times_recommended':old.get('times_recommended', 0) + (0 if same_round else 1),
                          'full_name':name, 'project_name':str(row.get('project_name') or name.split('/')[1])[:150],
-                         'project_description':str(row.get('project_description') or row.get('description') or '')[:500],
+                         'project_description':brief(row.get('project_description') or row.get('description')),
                          'stargazers_count':stars if type(stars) is int and stars >= 0 else None}
 
 
@@ -197,6 +198,8 @@ def excluded(records, days, *, now=None):
 
 
 def record_report(state, report):
+    if _preview(report):
+        return
     # Caller holds record.lock; re-read feedback that changed during a long search.
     records = history(state)
     blocked = excluded(records, report.get('repeat_days', 0))
@@ -268,7 +271,7 @@ def page(state, offset=0, limit=30, filter='all', sort='time', direction='desc',
             name = repo
         stamp = _time(item.get('at'))
         items.append({'full_name':name, 'project_name':item.get('project_name') or name.split('/')[1],
-                      'project_description':item.get('project_description') or '',
+                      'project_description':brief(item.get('project_description')),
                       'project_url':'https://github.com/'+name, 'stargazers_count':item.get('stargazers_count'),
                       'times_recommended':item.get('times_recommended') or None,
                       'at':stamp.isoformat() if stamp else None, 'feedback':item.get('feedback','shown')})
